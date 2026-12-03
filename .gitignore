@@ -23,6 +23,7 @@ service.json
 # 依赖与构建产物
 node_modules/
 ui/dist/
+dist/
 src-tauri/target/
 src-tauri/gen/schemas/
 .vite/
