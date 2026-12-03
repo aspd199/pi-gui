@@ -1,0 +1,195 @@
+import { BridgeError, ErrorCode } from './errors.js';
+import { searchFiles } from './files.js';
+import { listSessions, renameSession, deleteSession, assertExportPath } from './sessions.js';
+
+export const Method = Object.freeze({
+  OPEN: 'open',
+  PROMPT: 'prompt',
+  ABORT: 'abort',
+  STATE: 'state',
+  CLOSE: 'close',
+  LIST: 'list',
+  SESSIONS: 'sessions',
+  MESSAGES: 'messages',
+  META: 'meta',
+  SET_MODEL: 'set_model',
+  SET_THINKING: 'set_thinking',
+  SET_NAME: 'set_name',
+  COMPACT: 'compact',
+  EXPORT: 'export',
+  STATS: 'stats',
+  FORK_MESSAGES: 'fork_messages',
+  FORK: 'fork',
+  CLONE: 'clone',
+  TREE: 'tree',
+  FILES: 'files',
+  RENAME_SESSION: 'rename_session',
+  DELETE_SESSION: 'delete_session',
+  RESPOND_UI: 'respond_ui',
+});
+
+export function response(id, result) {
+  return { type: 'response', id, ok: true, result };
+}
+
+export function failure(id, error) {
+  return {
+    type: 'response',
+    id,
+    ok: false,
+    error: error?.toJSON?.() ?? { code: 'UNKNOWN', message: String(error?.message ?? error) },
+  };
+}
+
+export function event(sessionKey, payload) {
+  return { type: 'event', sessionKey, event: payload };
+}
+
+/**
+ * @param {any} manager
+ * @param {{ onEvent?: (env: any) => void }} [options]
+ */
+export function createDispatcher(manager, { onEvent } = {}) {
+  return async function dispatch(request) {
+    const { id, method, params = {} } = /** @type {any} */ (request ?? {});
+    switch (method) {
+      case Method.OPEN: {
+        const { onEvent: _ignored, ...options } = params.options ?? {};
+        const session = await manager.open(params.key, {
+          ...options,
+          onEvent: onEvent ? (ev) => onEvent(event(params.key, ev)) : undefined,
+        });
+        return response(id, { key: session.key, sessionId: session.sessionId, state: session.state });
+      }
+      case Method.PROMPT: {
+        const result = await manager.prompt(params.key, params.message, params.options);
+        return response(id, result);
+      }
+      case Method.ABORT: {
+        const session = manager.get(params.key);
+        // 中断幂等：没有这个会话说明确实没在跑，报错只会给出一个点了没用的停止按钮
+        if (!session) return response(id, { aborted: false, reason: 'no-session' });
+        await session.abort();
+        return response(id, { aborted: true });
+      }
+      case Method.STATE: {
+        const session = manager.get(params.key);
+        if (!session) throw new BridgeError(ErrorCode.BAD_STATE, '会话不存在: ' + params.key);
+        return response(id, {
+          state: session.state,
+          sessionId: session.sessionId,
+          ui: session.uiState,
+          pendingUi: session.pendingUi,
+        });
+      }
+      case Method.CLOSE: {
+        const closed = await manager.close(params.key);
+        return response(id, { closed });
+      }
+      case Method.LIST:
+        return response(id, { sessions: manager.list() });
+      case Method.SESSIONS: {
+        const sessions = await listSessions({
+          cwd: params.cwd,
+          sessionDir: params.sessionDir,
+          limit: params.limit,
+        });
+        return response(id, { sessions });
+      }
+      case Method.MESSAGES: {
+        const session = manager.get(params.key);
+        if (!session) throw new BridgeError(ErrorCode.BAD_STATE, '会话不存在: ' + params.key);
+        const messages = await session.getMessages();
+        return response(id, { messages });
+      }
+      case Method.META: {
+        const session = manager.get(params.key);
+        if (!session) throw new BridgeError(ErrorCode.BAD_STATE, '会话不存在: ' + params.key);
+        return response(id, await session.meta());
+      }
+      case Method.SET_MODEL: {
+        const session = manager.get(params.key);
+        if (!session) throw new BridgeError(ErrorCode.BAD_STATE, '会话不存在: ' + params.key);
+        const model = await session.setModel(params.provider, params.model);
+        return response(id, { model });
+      }
+      case Method.SET_THINKING: {
+        const session = manager.get(params.key);
+        if (!session) throw new BridgeError(ErrorCode.BAD_STATE, '会话不存在: ' + params.key);
+        return response(id, await session.setThinking(params.level));
+      }
+      case Method.SET_NAME: {
+        const session = manager.get(params.key);
+        if (!session) throw new BridgeError(ErrorCode.BAD_STATE, '会话不存在: ' + params.key);
+        return response(id, await session.setName(params.name));
+      }
+      case Method.COMPACT: {
+        const session = manager.get(params.key);
+        if (!session) throw new BridgeError(ErrorCode.BAD_STATE, '会话不存在: ' + params.key);
+        // 压缩与 prompt 共用同一个 pi 进程，必须走同一条串行队列
+        const result = await manager.enqueue(params.key, () => session.compact(params.instructions));
+        return response(id, result);
+      }
+      case Method.EXPORT: {
+        const session = manager.get(params.key);
+        if (!session) throw new BridgeError(ErrorCode.BAD_STATE, '会话不存在: ' + params.key);
+        // 路径由 WebView 提供，必须先限定在家目录 / 会话目录 / 工作目录之内
+        const target = params.path ? assertExportPath(params.path) : undefined;
+        return response(id, await session.exportHtml(target));
+      }
+      case Method.STATS: {
+        const session = manager.get(params.key);
+        if (!session) throw new BridgeError(ErrorCode.BAD_STATE, '会话不存在: ' + params.key);
+        return response(id, await session.stats());
+      }
+      case Method.FORK_MESSAGES: {
+        const session = manager.get(params.key);
+        if (!session) throw new BridgeError(ErrorCode.BAD_STATE, '会话不存在: ' + params.key);
+        return response(id, { messages: await session.forkMessages() });
+      }
+      case Method.FORK: {
+        const session = manager.get(params.key);
+        if (!session) throw new BridgeError(ErrorCode.BAD_STATE, '会话不存在: ' + params.key);
+        // 分叉会切换会话文件，与 prompt 共用串行队列
+        return response(id, await manager.enqueue(params.key, () => session.fork(params.entryId)));
+      }
+      case Method.CLONE: {
+        const session = manager.get(params.key);
+        if (!session) throw new BridgeError(ErrorCode.BAD_STATE, '会话不存在: ' + params.key);
+        return response(id, await manager.enqueue(params.key, () => session.clone()));
+      }
+      case Method.TREE: {
+        const session = manager.get(params.key);
+        if (!session) throw new BridgeError(ErrorCode.BAD_STATE, '会话不存在: ' + params.key);
+        return response(id, await session.tree());
+      }
+      case Method.FILES: {
+        const files = await searchFiles({ cwd: params.cwd, query: params.query, limit: params.limit });
+        return response(id, { files });
+      }
+      case Method.RENAME_SESSION: {
+        // 会话正在本进程里跑时必须经 pi 改名，否则文件里追加的名字会被 pi 的写入覆盖
+        const running = manager.list().find((item) => item.sessionId === params.id);
+        if (running) {
+          const session = manager.get(running.key);
+          if (!session) throw new BridgeError(ErrorCode.BAD_STATE, '会话不存在: ' + running.key);
+          return response(id, await session.setName(params.name));
+        }
+        return response(id, await renameSession({ path: params.path, name: params.name }));
+      }
+      case Method.DELETE_SESSION: {
+        // 会话正在本进程里跑时先关掉，否则 Windows 上文件被占用无法删除
+        const running = manager.list().find((item) => item.sessionId === params.id);
+        if (running) await manager.close(running.key);
+        return response(id, await deleteSession({ path: params.path }));
+      }
+      case Method.RESPOND_UI: {
+        const session = manager.get(params.key);
+        if (!session) throw new BridgeError(ErrorCode.BAD_STATE, '会话不存在: ' + params.key);
+        return response(id, await session.respondUi(params.id, params.response));
+      }
+      default:
+        throw new BridgeError(ErrorCode.UNKNOWN, '未知方法: ' + String(method));
+    }
+  };
+}

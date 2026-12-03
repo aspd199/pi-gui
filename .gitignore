@@ -1,0 +1,33 @@
+# 项目文档
+*.md
+!README.md
+
+# 敏感文件
+.env
+.env.*
+*.pem
+*.key
+*.p12
+credentials*
+service.json
+
+# 临时文件
+*.tmp
+*.bak
+*.swp
+*~
+
+# 日志文件
+*.log
+
+# 依赖与构建产物
+node_modules/
+ui/dist/
+src-tauri/target/
+src-tauri/gen/schemas/
+.vite/
+*.tsbuildinfo
+
+# 临时物与探针产物
+.tmp/
+probe/

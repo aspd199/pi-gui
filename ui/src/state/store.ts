@@ -1,0 +1,403 @@
+import { stripAnsi } from '../lib/ansi.ts';
+
+export type ToolStatus = 'running' | 'done';
+
+export type Block =
+  | { kind: 'text'; text: string }
+  | { kind: 'thinking'; text: string }
+  | {
+      kind: 'tool';
+      callId: string;
+      name: string;
+      args: unknown;
+      output: string;
+      isError: boolean;
+      durationMs?: number;
+      status: ToolStatus;
+    };
+
+export interface ChatMessage {
+  id: string;
+  role: 'user' | 'assistant' | 'toolResult';
+  blocks: Block[];
+  streaming?: boolean;
+  // 用户中断 / 进程崩溃导致这一轮没跑完
+  interrupted?: boolean;
+  model?: string;
+  // pi 的 assistant 消息带 stopReason，error 时正文为空、原因只在 errorMessage 里
+  stopReason?: string;
+  errorMessage?: string;
+  usage?: { input: number; output: number; totalTokens: number };
+}
+
+export interface AppState {
+  messages: ChatMessage[];
+  streaming: boolean;
+  status: string;
+  widgets: Record<string, string[]>;
+  error: string | null;
+  runStartedAt: number | null;
+  pendingUi: UiRequest[];
+  notice: { seq: number; text: string; level: string } | null;
+}
+
+// 扩展通过 extension_ui_request 要用户回答的对话框；notice 是长文本通知的只读弹层
+export interface UiRequest {
+  id: string;
+  method: 'select' | 'confirm' | 'input' | 'editor' | 'notice';
+  title: string;
+  message?: string;
+  options?: string[];
+  placeholder?: string;
+  prefill?: string;
+}
+
+export const initialState: AppState = {
+  messages: [],
+  streaming: false,
+  status: '',
+  widgets: {},
+  error: null,
+  runStartedAt: null,
+  pendingUi: [],
+  notice: null,
+};
+
+let messageSeq = 0;
+function nextId(prefix: string): string {
+  messageSeq += 1;
+  return `${prefix}-${messageSeq}`;
+}
+
+function textOf(content: unknown): string {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  return content
+    .map((part: any) => (typeof part === 'string' ? part : part?.type === 'text' ? part.text ?? '' : ''))
+    .join('');
+}
+
+export function blocksFromContent(content: unknown): Block[] {
+  if (typeof content === 'string') return content ? [{ kind: 'text', text: content }] : [];
+  if (!Array.isArray(content)) return [];
+  const blocks: Block[] = [];
+  for (const part of content) {
+    if (!part || typeof part !== 'object') continue;
+    if (part.type === 'text' && part.text) blocks.push({ kind: 'text', text: part.text });
+    else if (part.type === 'thinking' && part.thinking) blocks.push({ kind: 'thinking', text: stripAnsi(part.thinking) });
+    else if (part.type === 'toolCall') {
+      blocks.push({
+        kind: 'tool',
+        callId: part.id ?? nextId('call'),
+        name: part.name ?? 'tool',
+        args: part.arguments ?? null,
+        output: '',
+        isError: false,
+        status: 'running',
+      });
+    }
+  }
+  return blocks;
+}
+
+export function messageFromPi(raw: any): ChatMessage | null {
+  const role = raw?.role;
+  if (role !== 'user' && role !== 'assistant' && role !== 'toolResult') return null;
+  return {
+    id: nextId(role),
+    role,
+    blocks: blocksFromContent(raw.content),
+    model: role === 'assistant' ? raw.model : undefined,
+    stopReason: role === 'assistant' ? raw.stopReason : undefined,
+    errorMessage: role === 'assistant' ? raw.errorMessage : undefined,
+    usage: raw.usage
+      ? { input: raw.usage.input ?? 0, output: raw.usage.output ?? 0, totalTokens: raw.usage.totalTokens ?? 0 }
+      : undefined,
+  };
+}
+
+export function hydrate(messages: unknown[]): ChatMessage[] {
+  let out: ChatMessage[] = [];
+  for (const raw of messages) {
+    const role = (raw as any)?.role;
+    if (role === 'toolResult') {
+      out = attachToolResult(out, raw as any);
+      continue;
+    }
+    const message = messageFromPi(raw);
+    if (message) out = [...out, message];
+  }
+  return out;
+}
+
+// toolResult 是独立消息，需要回填到发起调用的那个工具块上
+export function attachToolResult(messages: ChatMessage[], raw: any): ChatMessage[] {
+  const callId = raw?.toolCallId;
+  const output = textOf(raw?.content);
+  let matched = false;
+
+  const next = messages.map((message) => {
+    const index = message.blocks.findIndex((block) => block.kind === 'tool' && block.callId === callId);
+    if (index < 0) return message;
+    matched = true;
+    const blocks = message.blocks.slice();
+    const block = blocks[index] as Extract<Block, { kind: 'tool' }>;
+    blocks[index] = {
+      ...block,
+      output,
+      isError: Boolean(raw.isError),
+      durationMs: raw.durationMs,
+      status: 'done',
+    };
+    return { ...message, blocks };
+  });
+
+  if (matched) return next;
+  return [...next, { id: nextId('toolResult'), role: 'toolResult', blocks: [{ kind: 'text', text: output }] }];
+}
+
+function withLive(messages: ChatMessage[], update: (message: ChatMessage) => ChatMessage): ChatMessage[] {
+  const last = messages[messages.length - 1];
+  if (last && last.streaming) {
+    const head = messages.slice(0, -1);
+    head.push(update(last));
+    return head;
+  }
+  return [...messages, update({ id: nextId('live'), role: 'assistant', blocks: [], streaming: true })];
+}
+
+function appendDelta(message: ChatMessage, kind: 'text' | 'thinking', delta: string): ChatMessage {
+  const blocks = message.blocks.slice();
+  const last = blocks[blocks.length - 1];
+  if (last && last.kind === kind) blocks[blocks.length - 1] = { ...last, text: last.text + delta };
+  else blocks.push({ kind, text: delta });
+  return { ...message, blocks };
+}
+
+function upsertTool(
+  message: ChatMessage,
+  callId: string,
+  patch: Partial<Extract<Block, { kind: 'tool' }>>,
+): ChatMessage {
+  const blocks = message.blocks.slice();
+  const index = blocks.findIndex((block) => block.kind === 'tool' && block.callId === callId);
+  if (index < 0) {
+    blocks.push({
+      kind: 'tool',
+      callId,
+      name: patch.name ?? 'tool',
+      args: patch.args ?? null,
+      output: patch.output ?? '',
+      isError: Boolean(patch.isError),
+      durationMs: patch.durationMs,
+      status: patch.status ?? 'running',
+    });
+  } else {
+    const current = blocks[index] as Extract<Block, { kind: 'tool' }>;
+    blocks[index] = { ...current, ...patch };
+  }
+  return { ...message, blocks };
+}
+
+export type AppAction =
+  | { type: 'reset' }
+  | { type: 'hydrate'; messages: unknown[] }
+  | { type: 'event'; event: any }
+  | { type: 'ui_answer'; id: string }
+  | { type: 'interrupt_run' }
+  | { type: 'error'; message: string | null };
+
+export function reducer(state: AppState, action: AppAction): AppState {
+  switch (action.type) {
+    case 'reset':
+      return { ...initialState };
+    case 'hydrate':
+      return { ...initialState, messages: hydrate(action.messages) };
+    case 'error':
+      return { ...state, error: action.message };
+    case 'ui_answer':
+      return { ...state, pendingUi: state.pendingUi.filter((item) => item.id !== action.id) };
+    case 'interrupt_run': {
+      // 用户点停止，或下游（桥接 / pi）已换人：本地必须收尾，否则停止按钮变成点了只报错的僵尸
+      if (!state.streaming) return state;
+      const messages = state.messages.map((m) =>
+        m.streaming ? { ...m, streaming: false, interrupted: true } : m,
+      );
+      return { ...state, messages, streaming: false, runStartedAt: null };
+    }
+    case 'event':
+      return applyEvent(state, action.event);
+    default:
+      return state;
+  }
+}
+
+export function applyEvent(state: AppState, event: any): AppState {
+  switch (event?.kind) {
+    case 'run_start':
+      // 新一轮开始意味着上一轮遗留的对话框已经作废
+      return { ...state, streaming: true, runStartedAt: Date.now(), error: null, pendingUi: [] };
+
+    case 'text':
+      return { ...state, messages: withLive(state.messages, (m) => appendDelta(m, 'text', event.delta ?? '')) };
+
+    case 'thinking':
+      return { ...state, messages: withLive(state.messages, (m) => appendDelta(m, 'thinking', event.delta ?? '')) };
+
+    case 'tool_start':
+      return {
+        ...state,
+        messages: withLive(state.messages, (m) =>
+          upsertTool(m, event.callId, { name: event.tool, args: event.raw?.args ?? null, status: 'running' }),
+        ),
+      };
+
+    case 'tool_update':
+      return {
+        ...state,
+        messages: withLive(state.messages, (m) =>
+          upsertTool(m, event.callId, { output: textOf(event.raw?.partialResult?.content), status: 'running' }),
+        ),
+      };
+
+    case 'tool_end':
+      return {
+        ...state,
+        messages: withLive(state.messages, (m) =>
+          upsertTool(m, event.callId, {
+            output: textOf(event.raw?.result?.content),
+            isError: Boolean(event.raw?.isError),
+            durationMs: event.raw?.durationMs,
+            status: 'done',
+          }),
+        ),
+      };
+
+    case 'run_end': {
+      // agent_end 只用来收口本轮；willRetry 时后面还有一轮，状态不动
+      if (event.willRetry) return state;
+      const messages = state.messages.map((m) => (m.streaming ? { ...m, streaming: false } : m));
+      return { ...state, messages, streaming: false, runStartedAt: null };
+    }
+
+    case 'message_end': {
+      const raw = event.message ?? event.raw?.message;
+      if (!raw) return state;
+      if (raw.role === 'system') return state;
+      if (raw.role === 'toolResult') {
+        return { ...state, messages: attachToolResult(state.messages, raw) };
+      }
+      const message = messageFromPi(raw);
+      if (!message) return state;
+
+      const last = state.messages[state.messages.length - 1];
+      if (message.role === 'assistant' && last?.streaming) {
+        const head = state.messages.slice(0, -1);
+        // 流式增量已经铺好工具块，用规范消息覆盖正文但保留工具结果
+        const merged = message.blocks.map((block) => {
+          if (block.kind !== 'tool') return block;
+          const live = last.blocks.find((b) => b.kind === 'tool' && b.callId === block.callId);
+          return live && live.kind === 'tool' && live.output ? { ...block, ...live, status: live.status } : block;
+        });
+        // 沿用 live 的 id 并保留 streaming：换 id 会让整块重挂载，光标也会闪一下断掉
+        head.push({ ...message, id: last.id, streaming: state.streaming, blocks: merged });
+        return { ...state, messages: head };
+      }
+      return { ...state, messages: [...state.messages, message] };
+    }
+
+    case 'settled': {
+      let messages = state.messages.map((m) => (m.streaming ? { ...m, streaming: false } : m));
+      if (event.aborted) {
+        // 用户中断与正常结束在事件里只差这一个字段，不打标记就完全看不出来
+        for (let i = messages.length - 1; i >= 0; i -= 1) {
+          if (messages[i].role !== 'assistant') continue;
+          messages = messages.slice();
+          messages[i] = { ...messages[i], interrupted: true };
+          break;
+        }
+      }
+      // 空回复通常是失败：留一条什么都没有的消息纯属噪音；带 errorMessage 的要留下说明原因
+      messages = messages.filter(
+        (m) => !(m.role === 'assistant' && m.blocks.length === 0 && !m.errorMessage),
+      );
+      // 注意：不在这里清 pendingUi，扩展命令的对话框可能跨过 settled 仍在等待回答
+      return { ...state, messages, streaming: false, runStartedAt: null };
+    }
+
+    case 'crashed': {
+      const messages = state.messages.map((m) =>
+        m.streaming ? { ...m, streaming: false, interrupted: true } : m,
+      );
+      return {
+        ...state,
+        messages,
+        streaming: false,
+        runStartedAt: null,
+        pendingUi: [],
+        error: String(event.reason ?? 'pi 进程已退出'),
+      };
+    }
+
+    case 'ui': {
+      const payload = event.payload ?? {};
+      if (event.method === 'setStatus') {
+        const value = payload.status ?? payload.statusText ?? payload.value ?? payload.text;
+        const status = stripAnsi(String(value ?? '')).trim();
+        return { ...state, status };
+      }
+      if (event.method === 'setWidget') {
+        const key = String(payload.widgetKey ?? 'widget');
+        const widgets = { ...state.widgets };
+        if (Array.isArray(payload.widgetLines) && payload.widgetLines.length) {
+          widgets[key] = payload.widgetLines.map((line: string) => stripAnsi(line));
+        } else {
+          delete widgets[key];
+        }
+        return { ...state, widgets };
+      }
+      if (event.method === 'notify') {
+        const text = stripAnsi(String(payload.message ?? '')).trim();
+        if (!text) return state;
+        const level = String(payload.notifyType ?? 'info');
+        // 多行或较长的通知（例如 /mcp 的服务器清单）塞进 toast 看不清，改用弹层
+        if (text.includes('\n') || text.length > 120) {
+          const id = `notice-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+          const long: UiRequest = { id, method: 'notice', title: '来自扩展', message: text };
+          return {
+            ...state,
+            pendingUi: [...state.pendingUi.filter((item) => item.method !== 'notice'), long],
+          };
+        }
+        return { ...state, notice: { seq: (state.notice?.seq ?? 0) + 1, text, level } };
+      }
+      if (
+        payload.method === 'select' ||
+        payload.method === 'confirm' ||
+        payload.method === 'input' ||
+        payload.method === 'editor'
+      ) {
+        const request: UiRequest = {
+          id: String(payload.id),
+          method: payload.method,
+          title: String(payload.title ?? ''),
+          message: payload.message ? String(payload.message) : undefined,
+          options: Array.isArray(payload.options) ? payload.options.map((item: unknown) => String(item)) : undefined,
+          placeholder: payload.placeholder ? String(payload.placeholder) : undefined,
+          prefill: payload.prefill ? String(payload.prefill) : undefined,
+        };
+        const exists = state.pendingUi.some((item) => item.id === request.id);
+        return {
+          ...state,
+          pendingUi: exists
+            ? state.pendingUi.map((item) => (item.id === request.id ? request : item))
+            : [...state.pendingUi, request],
+        };
+      }
+      return state;
+    }
+
+    default:
+      return state;
+  }
+}

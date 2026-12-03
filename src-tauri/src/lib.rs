@@ -1,0 +1,230 @@
+mod bridge;
+
+use std::io::Write;
+
+use tauri::Manager;
+
+fn trace(msg: &str) {
+    if let Ok(path) = std::env::var("PI_GUI_TRACE") {
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
+            let _ = writeln!(file, "{msg}");
+            let _ = file.flush();
+        }
+    }
+}
+
+#[tauri::command]
+async fn pick_files(app: tauri::AppHandle) -> Result<Vec<String>, String> {
+    use tauri_plugin_dialog::DialogExt;
+    let picked = tauri::async_runtime::spawn_blocking(move || app.dialog().file().blocking_pick_files())
+        .await
+        .map_err(|err| err.to_string())?;
+    Ok(picked
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|entry| entry.into_path().ok())
+        .map(|path| path.to_string_lossy().into_owned())
+        .collect())
+}
+
+#[tauri::command]
+async fn pick_folder(app: tauri::AppHandle) -> Result<Option<String>, String> {
+    use tauri_plugin_dialog::DialogExt;
+    let picked = tauri::async_runtime::spawn_blocking(move || app.dialog().file().blocking_pick_folder())
+        .await
+        .map_err(|err| err.to_string())?;
+    Ok(picked
+        .and_then(|entry| entry.into_path().ok())
+        .map(|path| path.to_string_lossy().into_owned()))
+}
+
+#[tauri::command]
+fn open_folder(path: String) -> Result<(), String> {
+    let target = std::path::PathBuf::from(&path);
+    if !target.is_dir() {
+        return Err(format!("目录不存在: {path}"));
+    }
+    let mut command = if cfg!(target_os = "windows") {
+        std::process::Command::new("explorer")
+    } else if cfg!(target_os = "macos") {
+        std::process::Command::new("open")
+    } else {
+        std::process::Command::new("xdg-open")
+    };
+    command
+        .arg(&target)
+        .spawn()
+        .map(|_| ())
+        .map_err(|err| format!("打开文件夹失败: {err}"))
+}
+
+const MAX_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ImagePayload {
+    mime_type: String,
+    data: String,
+    name: String,
+    size: usize,
+}
+
+// 不引第三方 crate：pi 只认裸 base64，自己编码二十行够了
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((input.len() + 2) / 3 * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+// 前端拿不到本地文件字节（没开 fs 插件），图片附件由这里读成 base64 交给 pi
+#[tauri::command]
+fn read_image(path: String) -> Result<ImagePayload, String> {
+    let target = std::path::PathBuf::from(&path);
+    let meta = std::fs::metadata(&target).map_err(|err| format!("读取图片失败: {err}"))?;
+    if !meta.is_file() {
+        return Err(format!("不是文件: {path}"));
+    }
+    if meta.len() > MAX_IMAGE_BYTES {
+        return Err(format!("图片超过 8 MB: {path}"));
+    }
+    let ext = target
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let mime = match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "bmp" => "image/bmp",
+        _ => return Err(format!("不支持的图片格式: {path}")),
+    };
+    let bytes = std::fs::read(&target).map_err(|err| format!("读取图片失败: {err}"))?;
+    let size = bytes.len();
+    Ok(ImagePayload {
+        mime_type: mime.to_string(),
+        data: base64_encode(&bytes),
+        name: target
+            .file_name()
+            .and_then(|value| value.to_str())
+            .unwrap_or("image")
+            .to_string(),
+        size,
+    })
+}
+
+pub fn run() {
+    std::panic::set_hook(Box::new(|info| {
+        trace(&format!("PANIC: {info}"));
+    }));
+
+    trace("1 run: enter");
+
+    let app = tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.unminimize();
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+        }))
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_window_state::Builder::default().build())
+        .manage(bridge::Bridge::default())
+        .invoke_handler(tauri::generate_handler![
+            bridge::bridge_status,
+            bridge::bridge_start,
+            bridge::bridge_send,
+            bridge::bridge_records,
+            bridge::env_check,
+            pick_files,
+            pick_folder,
+            open_folder,
+            read_image,
+        ])
+        .setup(|app| {
+            trace("2 setup: enter");
+
+            if let Ok(out) = std::env::var("PI_GUI_SMOKE_OUT") {
+                trace("3 setup: smoke mode");
+                bridge::start(app.handle());
+                bridge::smoke(app.handle(), out);
+                trace("4 setup: smoke done");
+                return Ok(());
+            }
+
+            match app.get_webview_window("main") {
+                Some(window) => {
+                    let size = window
+                        .inner_size()
+                        .map(|s| format!("{}x{}", s.width, s.height))
+                        .unwrap_or_else(|err| format!("err:{err}"));
+                    let visible = window.is_visible().unwrap_or(false);
+                    trace(&format!("3 setup: window found size={size} visible={visible}"));
+
+                    if cfg!(debug_assertions) {
+                        if let Ok(out) = std::env::var("PI_GUI_DIAG") {
+                            std::thread::spawn(move || {
+                                std::thread::sleep(std::time::Duration::from_secs(6));
+                                trace("6 diag: eval start");
+                                let eval = window.eval(
+                                    r#"document.title='DIAG:'+JSON.stringify({href:location.href,ready:document.readyState,root:(document.getElementById('root')?document.getElementById('root').children.length:-1),body:document.body.innerHTML.length,sheets:document.styleSheets.length})"#,
+                                );
+                                trace(&format!("7 diag: eval ret={:?}", eval.is_ok()));
+                                std::thread::sleep(std::time::Duration::from_millis(800));
+                                let title = window.title().unwrap_or_else(|_| "?".into());
+                                trace(&format!("8 diag: title(len={})", title.len()));
+                                let _ = std::fs::write(&out, title);
+                                trace("9 diag: written");
+                            });
+                        }
+                    }
+                }
+                None => trace("3 setup: window MISSING"),
+            }
+
+            trace("4 setup: before bridge start");
+            bridge::start(app.handle());
+            trace("5 setup: exit");
+            Ok(())
+        })
+        .build(tauri::generate_context!())
+        .expect("构建 Tauri 应用失败");
+
+    trace("5 run: build ok, entering event loop");
+
+    app.run(|handle, event| {
+        if matches!(
+            event,
+            tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit
+        ) {
+            trace("run: exit event, shutting bridge");
+            bridge::shutdown(handle);
+        }
+    });
+
+    trace("run: event loop exited");
+}

@@ -1,0 +1,5 @@
+{
+  "name": "pi-gui-bridge",
+  "private": true,
+  "type": "module"
+}
