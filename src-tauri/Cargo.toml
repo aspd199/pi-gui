@@ -1,6 +1,6 @@
 [package]
 name = "pi-gui"
-version = "0.1.0"
+version = "0.1.1"
 description = "Pi 桌面壳层"
 edition = "2021"
 rust-version = "1.77"

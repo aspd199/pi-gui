@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { loadSdk } from './resolve-pi.js';
+import { scanSessions, defaultSessionDirForCwd } from './session-index.js';
 import { BridgeError, ErrorCode } from './errors.js';
 
 const PREVIEW_LIMIT = 140;
@@ -137,26 +138,17 @@ export async function deleteSession({ path: target } = {}) {
   );
 }
 
-// 会话索引由 pi 的 SessionManager 提供，GUI 不自建存储
 /**
  * @param {{ cwd?: string, sessionDir?: string, limit?: number }} [options]
  */
 export async function listSessions({ cwd, sessionDir, limit = DEFAULT_LIMIT } = {}) {
-  const sdk = await loadSdk();
-  const { SessionManager } = sdk;
-  if (typeof SessionManager?.list !== 'function' || typeof SessionManager?.listAll !== 'function') {
-    throw new BridgeError(ErrorCode.UNKNOWN, 'pi SDK 未提供 SessionManager.list/listAll');
-  }
-
-  const sessions = sessionDir
-    ? await SessionManager.listAll(sessionDir)
+  const dir = sessionDir
+    ? path.resolve(sessionDir)
     : cwd
-      ? await SessionManager.list(cwd)
-      : await SessionManager.listAll();
-  // 先归一成 ISO 字符串再排序：ISO 8601 可直接按字典序比较，Date 对象不行
-  const summaries = sessions
-    .map(toSummary)
-    .sort((a, b) => String(b.modified ?? '').localeCompare(String(a.modified ?? '')));
+      ? defaultSessionDirForCwd(cwd)
+      : undefined;
+  const sessions = await scanSessions({ dir });
+  const summaries = sessions.map(toSummary);
 
   for (const item of summaries) {
     if (item.path) discoveredRoots.add(path.dirname(item.path));
