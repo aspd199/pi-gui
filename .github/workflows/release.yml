@@ -36,7 +36,7 @@ jobs:
 
       - name: Package
         shell: pwsh
-        run: Compress-Archive -Path dist/* -DestinationPath "pi-gui-${{ github.ref_name }}-win-x64.zip"
+        run: tar -a -c -f "pi-gui-${{ github.ref_name }}-win-x64.zip" -C src-tauri/target/release pi-gui.exe bridge
 
       - name: Publish
         uses: softprops/action-gh-release@v2
