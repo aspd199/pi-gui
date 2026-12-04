@@ -35,6 +35,6 @@ npm install -g --ignore-scripts @earendil-works/pi-coding-agent
 pnpm add -g --ignore-scripts @earendil-works/pi-coding-agent
 ```
 
-##注意事项
+## 注意事项
 
 pi 必须是 npm / pnpm 全局安装版本。 zip 版本没有 SDK 入口，桥接无法加载 `RpcClient`。
