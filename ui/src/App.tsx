@@ -8,7 +8,7 @@ import {
   type CSSProperties,
   type PointerEvent as ReactPointerEvent,
 } from 'react';
-import { Composer, type ComposerSeed } from './components/Composer.tsx';
+import { Composer } from './components/Composer.tsx';
 import { Conversation } from './components/Conversation.tsx';
 import { ExtUi, type UiResponse } from './components/ExtUi.tsx';
 import { Header } from './components/Header.tsx';
@@ -17,6 +17,7 @@ import { Picker, type PickItem } from './components/Picker.tsx';
 import { SessionList, type Project } from './components/SessionList.tsx';
 import { StatusBar } from './components/StatusBar.tsx';
 import { PanelLeft, PanelLeftClose } from './components/icons.tsx';
+import { getCurrentWindow } from '@tauri-apps/api/window';
 import {
   BridgeClient,
   type BridgeStatus,
@@ -86,10 +87,14 @@ export default function App() {
   const [env, setEnv] = useState<EnvReport | null>(null);
   const [piVersion, setPiVersion] = useState<string | null>(null);
   const [current, setCurrent] = useState<Current | null>(null);
+  const [currentPath, setCurrentPath] = useState<string | null>(null);
+  const [opening, setOpening] = useState(false);
+  const [olderCursor, setOlderCursor] = useState<number | undefined>(undefined);
+  const [hasOlder, setHasOlder] = useState(false);
+  const [loadingOlder, setLoadingOlder] = useState(false);
   const [logs, setLogs] = useState<LogLine[]>([]);
   const [showLogs, setShowLogs] = useState(false);
   const [query, setQuery] = useState('');
-  const [seed, setSeed] = useState<ComposerSeed | null>(null);
   const [meta, setMeta] = useState<MetaInfo | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [sidebarOpen, setSidebarOpen] = useState(true);
@@ -100,12 +105,17 @@ export default function App() {
   });
 
   const currentKey = useRef<string | null>(null);
-  const seedSeq = useRef(0);
+  const openSeq = useRef(0);
   // 桥接换代会发生在 onRecord 的闭包里，那里读不到最新 state，只能靠 ref 传
   const streamingRef = useRef(false);
   const notifyRef = useRef<(message: string) => void>(() => {});
   const listed = current?.id ? sessions.find((session) => session.id === current.id) : undefined;
-  const title = listed?.name || listed?.preview || current?.title || 'pi';
+  const title = listed?.name || listed?.preview || current?.title || 'Pi GUI';
+
+  useEffect(() => {
+    void getCurrentWindow().setTitle(title).catch(() => undefined);
+  }, [title]);
+
   // 需要回答的对话框优先于只读通知，避免通知挡住正在等待的交互
   const extUiRequest =
     state.pendingUi.find((item) => item.method !== 'notice') ?? state.pendingUi[0] ?? null;
@@ -175,45 +185,101 @@ export default function App() {
     async (target?: SessionSummary, cwd?: string) => {
       const dir = target?.cwd ?? cwd;
       const key = target?.id ?? `new-${Date.now()}`;
+      const seq = openSeq.current + 1;
+      openSeq.current = seq;
       currentKey.current = key;
       setCurrent({ key, id: target?.id ?? null, title: target?.name || target?.preview || '新会话', cwd: dir });
+      setCurrentPath(target?.path ?? null);
       setMeta(null);
+      setOpening(Boolean(target));
+      setOlderCursor(undefined);
+      setHasOlder(false);
+      setLoadingOlder(false);
       dispatch({ type: 'reset' });
 
-      try {
-        const options: Record<string, unknown> = {};
-        if (target) {
-          options.sessionId = target.id;
-          options.cwd = target.cwd;
-        } else if (dir) {
-          options.cwd = dir;
-        }
-        const opened = await client.request<{ sessionId: string | null }>('open', { key, options }, 90000);
-        // 连点两个会话时，慢的旧请求不能覆盖新会话
-        if (currentKey.current !== key) return;
-        if (opened.sessionId) {
-          setCurrent((value) => (value && value.key === key ? { ...value, id: opened.sessionId } : value));
-        }
-        if (target) {
-          const history = await client.request<{ messages: unknown[] }>('messages', { key }, 60000);
-          if (currentKey.current !== key) return;
-          dispatch({ type: 'hydrate', messages: history.messages });
-        }
-        try {
-          const info = await client.request<MetaInfo>('meta', { key }, 60000);
-          if (currentKey.current !== key) return;
-          setMeta(info);
-        } catch {
-          // 取不到元信息不影响继续用这个会话
-          if (currentKey.current === key) setMeta(null);
-        }
-      } catch (error) {
-        if (currentKey.current !== key) return;
-        dispatch({ type: 'error', message: messageOf(error) });
+      const stale = () => currentKey.current !== key || openSeq.current !== seq;
+      const options: Record<string, unknown> = {};
+      if (target) {
+        options.sessionId = target.id;
+        options.cwd = target.cwd;
+      } else if (dir) {
+        options.cwd = dir;
       }
+      const openPromise = client
+        .request<{ sessionId: string | null }>('open', { key, options }, 90000)
+        .then((opened) => {
+          if (stale()) return;
+          if (opened.sessionId) {
+            setCurrent((value) => (value && value.key === key ? { ...value, id: opened.sessionId } : value));
+          }
+        })
+        .catch((error: unknown) => {
+          if (!stale()) dispatch({ type: 'error', message: messageOf(error) });
+        });
+
+      if (target?.path) {
+        try {
+          const history = await client.request<{ messages: unknown[]; before: number; hasMore: boolean }>(
+            'history',
+            { path: target.path, limit: 60 },
+            30000,
+          );
+          if (stale()) return;
+          dispatch({ type: 'hydrate', messages: history.messages });
+          setOlderCursor(history.before);
+          setHasOlder(history.hasMore);
+        } catch (error) {
+          if (!stale()) dispatch({ type: 'error', message: messageOf(error) });
+        } finally {
+          if (!stale()) setOpening(false);
+        }
+      } else {
+        try {
+          await openPromise;
+        } finally {
+          if (!stale()) setOpening(false);
+        }
+      }
+
+      void openPromise.then(() => {
+        if (stale()) return;
+        return client
+          .request<MetaInfo>('meta', { key }, 60000)
+          .then((info) => {
+            if (!stale()) setMeta(info);
+          })
+          .catch(() => {
+            if (!stale()) setMeta(null);
+          });
+      });
     },
     [client],
   );
+
+  const loadOlder = useCallback(async () => {
+    const file = currentPath;
+    if (!file || olderCursor === undefined || loadingOlder) return;
+    const key = currentKey.current;
+    const seq = openSeq.current;
+    setLoadingOlder(true);
+    try {
+      const result = await client.request<{ messages: unknown[]; before: number; hasMore: boolean }>(
+        'history',
+        { path: file, before: olderCursor, limit: 60 },
+        30000,
+      );
+      if (currentKey.current !== key || openSeq.current !== seq) return;
+      dispatch({ type: 'prepend', messages: result.messages });
+      setOlderCursor(result.before);
+      setHasOlder(result.hasMore);
+    } catch (error) {
+      if (currentKey.current === key && openSeq.current === seq) {
+        dispatch({ type: 'error', message: messageOf(error) });
+      }
+    } finally {
+      if (currentKey.current === key && openSeq.current === seq) setLoadingOlder(false);
+    }
+  }, [client, currentPath, olderCursor, loadingOlder]);
 
   const searchFiles = useCallback(
     async (text: string): Promise<FileHit[]> => {
@@ -858,15 +924,14 @@ export default function App() {
               <Conversation
                 messages={state.messages}
                 streaming={state.streaming}
-                onPreset={(text) => {
-                  seedSeq.current += 1;
-                  setSeed({ id: seedSeq.current, text });
-                }}
+                opening={opening}
+                hasOlder={hasOlder}
+                loadingOlder={loadingOlder}
+                onLoadOlder={loadOlder}
               />
               <Composer
                 streaming={state.streaming}
                 draftKey={current.id ?? current.key}
-                seed={seed}
                 history={promptHistory}
                 cwd={current.cwd ?? null}
                 models={meta?.models ?? []}

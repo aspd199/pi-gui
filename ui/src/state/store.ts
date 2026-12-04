@@ -28,6 +28,8 @@ export interface ChatMessage {
   stopReason?: string;
   errorMessage?: string;
   usage?: { input: number; output: number; totalTokens: number };
+  timestamp?: number;
+  durationMs?: number;
 }
 
 export interface AppState {
@@ -113,7 +115,31 @@ export function messageFromPi(raw: any): ChatMessage | null {
     usage: raw.usage
       ? { input: raw.usage.input ?? 0, output: raw.usage.output ?? 0, totalTokens: raw.usage.totalTokens ?? 0 }
       : undefined,
+    timestamp: parseTimestamp(raw.timestamp),
   };
+}
+
+function parseTimestamp(value: unknown): number | undefined {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : undefined;
+  if (typeof value === 'string') {
+    const parsed = Date.parse(value);
+    return Number.isNaN(parsed) ? undefined : parsed;
+  }
+  return undefined;
+}
+
+// 耗时按「上一条用户消息 → 这条助手消息」算；工具调用期间的多条助手消息各自累计到当下
+function withDurations(messages: ChatMessage[]): ChatMessage[] {
+  let lastUserAt: number | undefined;
+  return messages.map((message) => {
+    if (message.role === 'user') {
+      lastUserAt = message.timestamp;
+      return message;
+    }
+    if (message.role !== 'assistant' || message.durationMs != null) return message;
+    if (message.timestamp == null || lastUserAt == null) return message;
+    return { ...message, durationMs: Math.max(0, message.timestamp - lastUserAt) };
+  });
 }
 
 export function hydrate(messages: unknown[]): ChatMessage[] {
@@ -127,7 +153,7 @@ export function hydrate(messages: unknown[]): ChatMessage[] {
     const message = messageFromPi(raw);
     if (message) out = [...out, message];
   }
-  return out;
+  return withDurations(out);
 }
 
 // toolResult 是独立消息，需要回填到发起调用的那个工具块上
@@ -202,6 +228,7 @@ function upsertTool(
 export type AppAction =
   | { type: 'reset' }
   | { type: 'hydrate'; messages: unknown[] }
+  | { type: 'prepend'; messages: unknown[] }
   | { type: 'event'; event: any }
   | { type: 'ui_answer'; id: string }
   | { type: 'interrupt_run' }
@@ -213,6 +240,11 @@ export function reducer(state: AppState, action: AppAction): AppState {
       return { ...initialState };
     case 'hydrate':
       return { ...initialState, messages: hydrate(action.messages) };
+    case 'prepend': {
+      const older = hydrate(action.messages);
+      if (older.length === 0) return state;
+      return { ...state, messages: withDurations([...older, ...state.messages]) };
+    }
     case 'error':
       return { ...state, error: action.message };
     case 'ui_answer':
@@ -301,9 +333,9 @@ export function applyEvent(state: AppState, event: any): AppState {
         });
         // 沿用 live 的 id 并保留 streaming：换 id 会让整块重挂载，光标也会闪一下断掉
         head.push({ ...message, id: last.id, streaming: state.streaming, blocks: merged });
-        return { ...state, messages: head };
+        return { ...state, messages: withDurations(head) };
       }
-      return { ...state, messages: [...state.messages, message] };
+      return { ...state, messages: withDurations([...state.messages, message]) };
     }
 
     case 'settled': {

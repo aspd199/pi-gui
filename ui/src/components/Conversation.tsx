@@ -1,31 +1,25 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef } from 'react';
 import type { ChatMessage } from '../state/store.ts';
 import { MessageItem } from './MessageItem.tsx';
-
-const PRESETS = ['解释这个项目的结构', '找到程序的入口', '帮我排查一个报错', '给这段代码补测试'];
-// 默认只渲染最近这些条，几百轮之后全量挂载会明显发涩
-const TAIL = 60;
 
 export function Conversation({
   messages,
   streaming,
-  onPreset,
+  opening,
+  hasOlder,
+  loadingOlder,
+  onLoadOlder,
 }: {
   messages: ChatMessage[];
   streaming: boolean;
-  onPreset: (text: string) => void;
+  opening: boolean;
+  hasOlder: boolean;
+  loadingOlder: boolean;
+  onLoadOlder: () => void;
 }) {
   const ref = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
   const anchor = useRef<number | null>(null);
-  const [expanded, setExpanded] = useState(false);
-
-  const hidden = expanded ? 0 : Math.max(0, messages.length - TAIL);
-  const visible = hidden > 0 ? messages.slice(hidden) : messages;
-
-  useEffect(() => {
-    if (messages.length === 0) setExpanded(false);
-  }, [messages.length]);
 
   useEffect(() => {
     const node = ref.current;
@@ -34,33 +28,33 @@ export function Conversation({
     if (stick.current || nearBottom) node.scrollTop = node.scrollHeight;
   }, [messages, streaming]);
 
-  // 展开更早的消息后，把视口按原有相对位置补回去，避免内容从上方长出来顶走画面
   useLayoutEffect(() => {
     const node = ref.current;
     if (!node || anchor.current === null) return;
     node.scrollTop = node.scrollHeight - anchor.current;
     anchor.current = null;
-  }, [expanded]);
+  }, [messages.length]);
 
-  const expand = () => {
+  const load = () => {
+    if (loadingOlder || !hasOlder) return;
     const node = ref.current;
     anchor.current = node ? node.scrollHeight - node.scrollTop : null;
-    setExpanded(true);
+    stick.current = false;
+    onLoadOlder();
   };
 
   if (messages.length === 0) {
     return (
       <div className="conversation is-empty" ref={ref}>
         <div className="empty">
-          <h2>开始对话</h2>
-          <p className="empty-hint">消息写入 pi 自己的会话文件，命令行里 pi -r 也能接着聊。</p>
-          <div className="presets" aria-label="开场提示">
-            {PRESETS.map((text) => (
-              <button type="button" key={text} onClick={() => onPreset(text)}>
-                {text}
-              </button>
-            ))}
-          </div>
+          {opening ? (
+            <p className="empty-hint">正在加载会话…</p>
+          ) : (
+            <>
+              <h2>开始对话</h2>
+              <p className="empty-hint">选择大模型，输入提示词，自动建立新会话。</p>
+            </>
+          )}
         </div>
       </div>
     );
@@ -73,14 +67,15 @@ export function Conversation({
       onScroll={(event) => {
         const node = event.currentTarget;
         stick.current = node.scrollHeight - node.scrollTop - node.clientHeight < 120;
+        if (node.scrollTop < 80) load();
       }}
     >
-      {hidden > 0 && (
-        <button type="button" className="conversation-more" onClick={expand}>
-          展开更早的 {hidden} 条消息
+      {(hasOlder || loadingOlder) && (
+        <button type="button" className="conversation-more" onClick={load} disabled={loadingOlder}>
+          {loadingOlder ? '正在加载更早的消息…' : '加载更早的消息'}
         </button>
       )}
-      {visible.map((message) => (
+      {messages.map((message) => (
         <MessageItem key={message.id} message={message} />
       ))}
     </div>

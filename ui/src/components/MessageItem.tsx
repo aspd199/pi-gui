@@ -1,4 +1,7 @@
+import { useState } from 'react';
 import type { Block, ChatMessage } from '../state/store.ts';
+import { IconButton } from './IconButton.tsx';
+import { Check, Copy } from './icons.tsx';
 import { Markdown } from './Markdown.tsx';
 import { ToolCard } from './ToolCard.tsx';
 
@@ -42,19 +45,26 @@ export function MessageItem({ message }: { message: ChatMessage }) {
     <BlockView key={`${message.id}-${index}`} block={block} streaming={Boolean(message.streaming)} />
   ));
 
+  const meta = (
+    <footer className="msg-author">
+      <CopyButton text={copyText(message)} />
+      <span className="msg-author-name">
+        {message.role === 'toolResult' ? '工具结果' : message.model || 'pi'}
+      </span>
+      {message.interrupted && <span className="msg-flag">已中断</span>}
+      {message.usage && message.usage.totalTokens > 0 && (
+        <span className="msg-meta">
+          {message.usage.input}↑ {message.usage.output}↓
+        </span>
+      )}
+      {formatDuration(message.durationMs) && (
+        <span className="msg-duration">{formatDuration(message.durationMs)}</span>
+      )}
+    </footer>
+  );
+
   return (
     <article className={`msg msg-${message.role}`}>
-      <header className="msg-author">
-        <span className="msg-author-name">
-          {message.role === 'toolResult' ? '工具结果' : message.model || 'pi'}
-        </span>
-        {message.interrupted && <span className="msg-flag">已中断</span>}
-        {message.usage && message.usage.totalTokens > 0 && (
-          <span className="msg-meta">
-            {message.usage.input}↑ {message.usage.output}↓
-          </span>
-        )}
-      </header>
       <div className="msg-content">
         {blocks}
         {message.errorMessage && (
@@ -65,6 +75,48 @@ export function MessageItem({ message }: { message: ChatMessage }) {
         )}
         {message.streaming && <span className="caret" />}
       </div>
+      {meta}
     </article>
   );
+}
+
+function copyText(message: ChatMessage): string {
+  return message.blocks
+    .filter((block): block is Extract<Block, { kind: 'text' }> => block.kind === 'text')
+    .map((block) => block.text)
+    .join('\n')
+    .trim();
+}
+
+function CopyButton({ text }: { text: string }) {
+  const [copied, setCopied] = useState(false);
+
+  const copy = async () => {
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1500);
+    } catch {
+      setCopied(false);
+    }
+  };
+
+  return (
+    <IconButton
+      label={copied ? '已复制' : '复制消息'}
+      className="msg-copy"
+      onClick={() => void copy()}
+      disabled={!text}
+    >
+      {copied ? <Check size={14} /> : <Copy size={14} />}
+    </IconButton>
+  );
+}
+
+function formatDuration(ms?: number): string | null {
+  if (ms == null || ms < 0) return null;
+  if (ms < 1000) return `${ms}ms`;
+  if (ms < 60000) return `${(ms / 1000).toFixed(1)}s`;
+  return `${Math.floor(ms / 60000)}m${Math.round((ms % 60000) / 1000)}s`;
 }

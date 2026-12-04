@@ -1,6 +1,7 @@
 import { BridgeError, ErrorCode } from './errors.js';
 import { searchFiles } from './files.js';
 import { listSessions, renameSession, deleteSession, assertExportPath } from './sessions.js';
+import { readHistoryPage } from './session-history.js';
 
 export const Method = Object.freeze({
   OPEN: 'open',
@@ -10,6 +11,7 @@ export const Method = Object.freeze({
   CLOSE: 'close',
   LIST: 'list',
   SESSIONS: 'sessions',
+  HISTORY: 'history',
   MESSAGES: 'messages',
   META: 'meta',
   SET_MODEL: 'set_model',
@@ -96,6 +98,12 @@ export function createDispatcher(manager, { onEvent } = {}) {
         });
         return response(id, { sessions });
       }
+      case Method.HISTORY:
+        return response(id, await readHistoryPage({
+          path: params.path,
+          before: params.before,
+          limit: params.limit,
+        }));
       case Method.MESSAGES: {
         const session = manager.get(params.key);
         if (!session) throw new BridgeError(ErrorCode.BAD_STATE, '会话不存在: ' + params.key);

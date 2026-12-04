@@ -10,11 +10,6 @@ import { BUILTIN_COMMANDS, isRuntimeCommandAllowed, parseBuiltin } from '../lib/
 import { MenuSelect } from './MenuSelect.tsx';
 import { ArrowUp, FileText, Paperclip, Stop, Terminal } from './icons.tsx';
 
-export interface ComposerSeed {
-  id: number;
-  text: string;
-}
-
 type Panel = 'files' | 'commands';
 
 interface PanelItem {
@@ -71,7 +66,6 @@ const THINKING_LABELS: Record<string, string> = {
 export function Composer({
   streaming,
   draftKey,
-  seed,
   history,
   cwd,
   models,
@@ -88,7 +82,6 @@ export function Composer({
 }: {
   streaming: boolean;
   draftKey: string;
-  seed: ComposerSeed | null;
   history: string[];
   cwd: string | null;
   models: ModelInfo[];
@@ -174,18 +167,6 @@ export function Composer({
     node.style.height = 'auto';
     node.style.height = Math.min(node.scrollHeight, 180) + 'px';
   }, [value, draftKey]);
-
-  useEffect(() => {
-    if (!seed) return;
-    setValue(seed.text);
-    valueRef.current = seed.text;
-    setHistoryIndex(-1);
-    const node = inputRef.current;
-    if (node) {
-      node.focus();
-      node.setSelectionRange(seed.text.length, seed.text.length);
-    }
-  }, [seed]);
 
   useEffect(() => {
     if (panel !== 'files') return;

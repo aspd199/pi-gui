@@ -59,7 +59,7 @@ function toSummary(info) {
 }
 
 // 只接受已存在的 .jsonl 会话文件，且必须落在会话目录内，避免误删误改其它路径
-function sessionFileOf(target) {
+export function sessionFileOf(target) {
   if (typeof target !== 'string' || !target.trim()) {
     throw new BridgeError(ErrorCode.BAD_STATE, '缺少会话文件路径');
   }

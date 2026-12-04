@@ -5,6 +5,7 @@ export class SessionManager {
   #sessions = new Map();
   #queues = new Map();
   #touched = new Map();
+  #opening = new Map();
   // 每个 key 最后一次的会话身份：会话被回收后重建时用，否则 open() 只能按默认值新建空会话
   #identity = new Map();
   #piInfo;
@@ -28,10 +29,23 @@ export class SessionManager {
   }
 
   async open(key, options = {}) {
+    const pending = this.#opening.get(key);
+    if (pending) return pending;
+    const task = this.#openImpl(key, options);
+    this.#opening.set(key, task);
+    try {
+      return await task;
+    } finally {
+      if (this.#opening.get(key) === task) this.#opening.delete(key);
+    }
+  }
+
+  async #openImpl(key, options = {}) {
     const existing = this.#sessions.get(key);
     if (existing) {
       this.#remember(key, options, existing.sessionId);
       this.#touch(key);
+      await existing.start();
       return existing;
     }
     const { onEvent, ...overrides } = options;

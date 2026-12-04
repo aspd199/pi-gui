@@ -1,0 +1,97 @@
+import fsp from 'node:fs/promises';
+import { sessionFileOf } from './sessions.js';
+
+const CHUNK = 64 * 1024;
+const DEFAULT_LIMIT = 60;
+const ROLES = new Set(['user', 'assistant', 'toolResult']);
+
+function parseLine(bytes) {
+  if (!bytes.length) return null;
+  try {
+    const text = bytes.toString('utf8').replace(/\r$/, '');
+    if (!text.trim()) return null;
+    const value = JSON.parse(text);
+    return value && typeof value === 'object' ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+async function linesBefore(file, before, need) {
+  const stat = await fsp.stat(file);
+  const end = before == null ? stat.size : Math.max(0, Math.min(Number(before) || 0, stat.size));
+  if (end === 0) return [];
+
+  const chunks = [];
+  let cursor = end;
+  let newlines = 0;
+  const handle = await fsp.open(file, 'r');
+  try {
+    while (cursor > 0 && newlines < need * 4) {
+      const start = Math.max(0, cursor - CHUNK);
+      const buf = Buffer.alloc(cursor - start);
+      const { bytesRead } = await handle.read(buf, 0, buf.length, start);
+      if (bytesRead <= 0) break;
+      chunks.unshift({ start, bytes: buf.subarray(0, bytesRead) });
+      for (let i = 0; i < bytesRead; i += 1) if (buf[i] === 0x0a) newlines += 1;
+      cursor = start;
+    }
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
+
+  const merged = Buffer.concat(chunks.map((chunk) => chunk.bytes));
+  const base = chunks[0]?.start ?? 0;
+  const lines = [];
+  let start = 0;
+  for (let i = 0; i < merged.length; i += 1) {
+    if (merged[i] !== 0x0a) continue;
+    let stop = i;
+    if (stop > start && merged[stop - 1] === 0x0d) stop -= 1;
+    lines.push({ start: base + start, end: base + i + 1, bytes: merged.subarray(start, stop) });
+    start = i + 1;
+  }
+  if (start < merged.length) {
+    lines.push({ start: base + start, end: base + merged.length, bytes: merged.subarray(start) });
+  }
+  return lines.filter((line) => line.end <= end);
+}
+
+export async function readHistoryPage({ path: target, before, limit = DEFAULT_LIMIT } = {}) {
+  const file = sessionFileOf(target);
+  const max = Math.max(1, Math.min(Number(limit) || DEFAULT_LIMIT, 500));
+  const lines = await linesBefore(file, before, max);
+  const entries = [];
+  for (const line of lines) {
+    const value = parseLine(line.bytes);
+    const message = value?.type === 'message' ? value.message : null;
+    if (!message || typeof message !== 'object' || !ROLES.has(message.role)) continue;
+    entries.push({ start: line.start, message });
+  }
+  if (entries.length === 0) return { messages: [], before: 0, hasMore: false };
+
+  const groups = [];
+  let tail = null;
+  for (const entry of entries) {
+    if (!tail || entry.message.role === 'user' || entry.message.role === 'assistant') {
+      tail = [entry];
+      groups.push(tail);
+    } else {
+      tail.push(entry);
+    }
+  }
+
+  let count = 0;
+  let first = 0;
+  for (let i = groups.length - 1; i >= 0; i -= 1) {
+    count += groups[i].length;
+    first = i;
+    if (count >= max) break;
+  }
+  const selected = groups.slice(first).flat();
+  return {
+    messages: selected.map((entry) => entry.message),
+    before: selected[0].start,
+    hasMore: selected[0].start > 0,
+  };
+}

@@ -3,5 +3,5 @@
   "identifier": "default",
   "description": "M3 最小权限：只开核心 IPC 与事件，不授予 shell / fs / http 任何能力。子进程由 Rust 侧直接 spawn，不经 tauri-plugin-shell。",
   "windows": ["main"],
-  "permissions": ["core:default"]
+  "permissions": ["core:default", "core:window:allow-set-title"]
 }
