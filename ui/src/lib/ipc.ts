@@ -49,10 +49,41 @@ export interface ModelInfo {
   reasoning: boolean;
 }
 
+export interface CommandSourceInfo {
+  path: string;
+  source: string;
+  scope: string;
+  origin: string;
+}
+
 export interface CommandInfo {
   name: string;
   description: string;
   source: string;
+  sourceInfo?: CommandSourceInfo | null;
+}
+
+export interface SessionInfo {
+  sessionId: string | null;
+  sessionFile: string | null;
+  sessionName: string | null;
+  messageCount: number;
+  pendingMessageCount: number;
+  autoCompaction: boolean;
+  steeringMode: string;
+  followUpMode: string;
+  streaming: boolean;
+  compacting: boolean;
+}
+
+// get_session_stats 的字段；context 为 null 表示 pi 此刻无法估算上下文占用
+export interface SessionStats {
+  tokens: { input: number; output: number; cacheRead: number; cacheWrite: number; total: number };
+  cost: number;
+  context: { tokens: number | null; contextWindow: number; percent: number | null } | null;
+  messages: { user: number; assistant: number; total: number };
+  toolCalls: number;
+  toolResults: number;
 }
 
 export interface MetaInfo {
@@ -61,15 +92,75 @@ export interface MetaInfo {
   models: ModelInfo[];
   thinkingLevels: string[];
   commands: CommandInfo[];
+  session?: SessionInfo;
+  stats?: SessionStats | null;
+}
+
+// 桥接记录的 pi 子进程启动实况：参数、工作目录、起止时间
+export interface StartupInfo {
+  args: string[];
+  cwd: string | null;
+  startedAt: number;
+  readyAt: number;
+  durationMs: number;
+  resumed: boolean;
+}
+
+// 桥接自行发起的 pi 版本检查结果（与 TUI 同源接口，非 RPC）
+export interface UpdateInfo {
+  current: string;
+  latest: string | null;
+  newer: boolean;
+  checkedAt: number;
+  error: string | null;
+}
+
+// 上下文快照：活跃分支的 system 段落与消息，editable 由协议约束决定
+export interface ContextSection {
+  name: string;
+  text: string;
+  length: number;
+}
+
+export interface ContextMessage {
+  entryId: string;
+  index: number;
+  role: string;
+  timestamp: string | null;
+  text: string;
+  editable: boolean;
+  reason: string | null;
+  tools: string[];
+}
+
+export interface ContextSnapshot {
+  sessionFile: string;
+  sessionId: string;
+  cwd: string | null;
+  leafId: string | null;
+  system: { sections: ContextSection[]; forcedContent: string | null };
+  messages: ContextMessage[];
+}
+
+export interface ContextEdits {
+  sections?: Record<string, string>;
+  messages?: Record<string, string>;
+}
+
+export interface ContextApplyResult {
+  path: string;
+  sessionId: string;
+  entryCount: number;
+  applied: Array<{ kind: string; entryId?: string; names?: string[]; remove?: boolean }>;
+  skipped: Array<{ entryId: string; reason: string }>;
+  sessionFile?: string | null;
 }
 
 export interface FileHit {
   path: string;
   name: string;
   dir: string;
-}
-
-export type PromptBehavior = 'steer' | 'followUp';
+}export type PromptBehavior = 'steer' | 'followUp';
 
 export type PromptResult = { disposition: string; settled: boolean };
 
@@ -79,6 +170,76 @@ export interface ImagePayload {
   data: string;
   mimeType: string;
 }
+
+// 单个配置文件的状态；text/doc 为解析后的原文与对象，error 非空表示磁盘上的 JSON 已损坏
+export interface ConfigFileInfo {
+  path: string;
+  exists: boolean;
+  sha256: string | null;
+  size: number;
+  mtimeMs: number;
+  indentation: string;
+  error: string | null;
+  text: string | null;
+  doc: Record<string, any> | null;
+}
+
+// mcp.json 可能含明文令牌，桥接只回结构与服务器名
+export interface McpFileInfo {
+  path: string;
+  exists: boolean;
+  sha256: string | null;
+  error: string | null;
+  servers: string[];
+}
+
+export interface ConfigResourceItem {
+  name: string;
+  kind: 'file' | 'dir';
+  path: string;
+  size: number;
+  mtimeMs: number;
+}
+
+export interface ConfigResourceDir {
+  path: string;
+  scope: ConfigScope;
+  exists: boolean;
+  error: string | null;
+  items: ConfigResourceItem[];
+}
+
+export type ConfigResourceKind = 'extensions' | 'skills' | 'prompts';
+
+export type ConfigResources = Record<
+  ConfigResourceKind,
+  { global: ConfigResourceDir; project: ConfigResourceDir | null }
+>;
+
+export interface ConfigSnapshot {
+  agentDir: string;
+  guiDir: string;
+  cwd: string | null;
+  piVersion: string;
+  settings: {
+    global: ConfigFileInfo;
+    project: ConfigFileInfo | null;
+    effective: Record<string, any>;
+  };
+  mcp: { global: McpFileInfo; project: McpFileInfo | null };
+  schemaKeys: string[];
+  defaults: Record<string, any>;
+  resources: ConfigResources;
+}
+
+export interface ConfigWriteResult {
+  ok: boolean;
+  path: string;
+  sha256: string;
+  backup: string | null;
+}
+
+export type ConfigScope = 'global' | 'project';
 
 interface Handlers {
   onRecord: (entry: JournalEntry) => void;

@@ -2,6 +2,8 @@ import { BridgeError, ErrorCode } from './errors.js';
 import { searchFiles } from './files.js';
 import { listSessions, renameSession, deleteSession, assertExportPath } from './sessions.js';
 import { readHistoryPage } from './session-history.js';
+import { checkForUpdate } from './update-check.js';
+import { readConfig, writeConfig, revealConfig } from './config.js';
 
 export const Method = Object.freeze({
   OPEN: 'open',
@@ -24,10 +26,16 @@ export const Method = Object.freeze({
   FORK: 'fork',
   CLONE: 'clone',
   TREE: 'tree',
+  CONTEXT_READ: 'context_read',
+  CONTEXT_APPLY: 'context_apply',
   FILES: 'files',
   RENAME_SESSION: 'rename_session',
   DELETE_SESSION: 'delete_session',
   RESPOND_UI: 'respond_ui',
+  UPDATE_CHECK: 'update_check',
+  CONFIG_READ: 'config_read',
+  CONFIG_WRITE: 'config_write',
+  CONFIG_REVEAL: 'config_reveal',
 });
 
 export function response(id, result) {
@@ -49,9 +57,9 @@ export function event(sessionKey, payload) {
 
 /**
  * @param {any} manager
- * @param {{ onEvent?: (env: any) => void }} [options]
+ * @param {{ onEvent?: (env: any) => void, piVersion?: string }} [options]
  */
-export function createDispatcher(manager, { onEvent } = {}) {
+export function createDispatcher(manager, { onEvent, piVersion } = {}) {
   return async function dispatch(request) {
     const { id, method, params = {} } = /** @type {any} */ (request ?? {});
     switch (method) {
@@ -61,7 +69,12 @@ export function createDispatcher(manager, { onEvent } = {}) {
           ...options,
           onEvent: onEvent ? (ev) => onEvent(event(params.key, ev)) : undefined,
         });
-        return response(id, { key: session.key, sessionId: session.sessionId, state: session.state });
+        return response(id, {
+          key: session.key,
+          sessionId: session.sessionId,
+          state: session.state,
+          startup: session.startup ?? null,
+        });
       }
       case Method.PROMPT: {
         const result = await manager.prompt(params.key, params.message, params.options);
@@ -171,6 +184,17 @@ export function createDispatcher(manager, { onEvent } = {}) {
         if (!session) throw new BridgeError(ErrorCode.BAD_STATE, '会话不存在: ' + params.key);
         return response(id, await session.tree());
       }
+      case Method.CONTEXT_READ: {
+        const session = manager.get(params.key);
+        if (!session) throw new BridgeError(ErrorCode.BAD_STATE, '会话不存在: ' + params.key);
+        return response(id, await session.contextRead());
+      }
+      case Method.CONTEXT_APPLY: {
+        const session = manager.get(params.key);
+        if (!session) throw new BridgeError(ErrorCode.BAD_STATE, '会话不存在: ' + params.key);
+        // 写副本 + 切换会话，与 prompt 共用串行队列
+        return response(id, await manager.enqueue(params.key, () => session.contextApply(params.edits)));
+      }
       case Method.FILES: {
         const files = await searchFiles({ cwd: params.cwd, query: params.query, limit: params.limit });
         return response(id, { files });
@@ -196,6 +220,24 @@ export function createDispatcher(manager, { onEvent } = {}) {
         if (!session) throw new BridgeError(ErrorCode.BAD_STATE, '会话不存在: ' + params.key);
         return response(id, await session.respondUi(params.id, params.response));
       }
+      case Method.CONFIG_READ:
+        return response(id, await readConfig({ cwd: params.cwd }));
+      case Method.CONFIG_WRITE:
+        return response(
+          id,
+          await writeConfig({
+            scope: params.scope,
+            file: params.file,
+            cwd: params.cwd,
+            patch: params.patch,
+            doc: params.doc,
+            base: params.base,
+          }),
+        );
+      case Method.CONFIG_REVEAL:
+        return response(id, await revealConfig({ target: params.target, cwd: params.cwd }));
+      case Method.UPDATE_CHECK:
+        return response(id, await checkForUpdate({ current: piVersion, force: Boolean(params.force) }));
       default:
         throw new BridgeError(ErrorCode.UNKNOWN, '未知方法: ' + String(method));
     }

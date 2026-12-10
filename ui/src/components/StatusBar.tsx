@@ -1,15 +1,18 @@
-import type { BridgeStatus, EnvReport } from '../lib/ipc.ts';
+import type { BridgeStatus, EnvReport, UpdateInfo } from '../lib/ipc.ts';
+import { UpdateBadge } from './icons.tsx';
 import type { AppState } from '../state/store.ts';
 
 export function StatusBar({
   bridge,
   env,
   piVersion,
+  update,
   state,
 }: {
   bridge: BridgeStatus | null;
   env: EnvReport | null;
   piVersion: string | null;
+  update: UpdateInfo | null;
   state: AppState;
 }) {
   const tokens = state.messages.reduce((sum, message) => sum + (message.usage?.totalTokens ?? 0), 0);
@@ -27,7 +30,14 @@ export function StatusBar({
         {bridgeText}
       </span>
       <span className="sep">·</span>
-      <span className="status-cell">pi {piVersion ?? (env?.pi ? '已安装' : '未找到')}</span>
+      <span className="status-cell status-pi">
+        pi {piVersion ?? '—'}
+        {update?.newer && (
+          <span className="status-update" title={`pi ${update.latest} 可用`} aria-label={`pi ${update.latest} 可用`}>
+            <UpdateBadge size={12} />
+          </span>
+        )}
+      </span>
       <span className="sep">·</span>
       <span className="status-cell">node {env?.nodeVersion ?? '未知'}</span>
       {tokens > 0 && (

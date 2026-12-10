@@ -15,12 +15,20 @@ import { Header } from './components/Header.tsx';
 import { IconButton } from './components/IconButton.tsx';
 import { Picker, type PickItem } from './components/Picker.tsx';
 import { SessionList, type Project } from './components/SessionList.tsx';
+import { SettingsDialog } from './components/settings/index.tsx';
+import { SidePanel, type SidePanelItem } from './components/SidePanel.tsx';
 import { StatusBar } from './components/StatusBar.tsx';
-import { PanelLeft, PanelLeftClose } from './components/icons.tsx';
+import { SessionPanel, type ExtensionIssue } from './components/panels/SessionPanel.tsx';
+import { StartupPanel } from './components/panels/StartupPanel.tsx';
+import { ContextPanel } from './components/panels/ContextPanel.tsx';
+import { ContextEdit, PanelLeft, PanelLeftClose, Rocket, Session } from './components/icons.tsx';
 import { getCurrentWindow } from '@tauri-apps/api/window';
+import { getVersion } from '@tauri-apps/api/app';
 import {
   BridgeClient,
   type BridgeStatus,
+  type ContextApplyResult,
+  type ContextSnapshot,
   type EnvReport,
   type FileHit,
   type ImagePayload,
@@ -29,6 +37,8 @@ import {
   type PromptBehavior,
   type PromptResult,
   type SessionSummary,
+  type StartupInfo,
+  type UpdateInfo,
 } from './lib/ipc.ts';
 import { initialState, reducer, type Block } from './state/store.ts';
 import { BUILTIN_COMMANDS, isRuntimeCommandAllowed, parseBuiltin, type ParsedBuiltin } from './lib/commands.ts';
@@ -44,6 +54,8 @@ interface Current {
 
 const SIDEBAR_MIN = 200;
 const SIDEBAR_MAX = 560;
+const SIDE_MIN = 260;
+const SIDE_MAX = 640;
 
 const messageOf = (error: unknown): string =>
   error instanceof Error ? error.message : String(error);
@@ -103,9 +115,27 @@ export default function App() {
     const saved = Number(localStorage.getItem('ui.sidebar-width'));
     return Number.isFinite(saved) && saved >= SIDEBAR_MIN && saved <= SIDEBAR_MAX ? saved : 280;
   });
+  const [sideOpen, setSideOpen] = useState(() => localStorage.getItem('ui.side-panel-open') !== '0');
+  const [sideWidth, setSideWidth] = useState(() => {
+    const saved = Number(localStorage.getItem('ui.side-panel-width'));
+    return Number.isFinite(saved) && saved >= SIDE_MIN && saved <= SIDE_MAX ? saved : 320;
+  });
+  const [sidePanel, setSidePanel] = useState(() => localStorage.getItem('ui.side-panel') ?? 'startup');
+  const [sideResizing, setSideResizing] = useState(false);
+  const [piShim, setPiShim] = useState<string | null>(null);
+  const [guiVersion, setGuiVersion] = useState<string | null>(null);
+  const [update, setUpdate] = useState<UpdateInfo | null>(null);
+  const [startup, setStartup] = useState<StartupInfo | null>(null);
+  const [issues, setIssues] = useState<ExtensionIssue[]>([]);
+  const [context, setContext] = useState<ContextSnapshot | null>(null);
+  const [contextLoading, setContextLoading] = useState(false);
+  const [contextError, setContextError] = useState<string | null>(null);
+  const [contextBusy, setContextBusy] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
 
   const currentKey = useRef<string | null>(null);
   const openSeq = useRef(0);
+  const issueSeq = useRef(0);
   // 桥接换代会发生在 onRecord 的闭包里，那里读不到最新 state，只能靠 ref 传
   const streamingRef = useRef(false);
   const notifyRef = useRef<(message: string) => void>(() => {});
@@ -115,6 +145,13 @@ export default function App() {
   useEffect(() => {
     void getCurrentWindow().setTitle(title).catch(() => undefined);
   }, [title]);
+
+  // 应用版本由 Tauri 从 tauri.conf.json 读，构建时与 package.json 同步
+  useEffect(() => {
+    void getVersion()
+      .then((version) => setGuiVersion(version))
+      .catch(() => setGuiVersion(null));
+  }, []);
 
   // 需要回答的对话框优先于只读通知，避免通知挡住正在等待的交互
   const extUiRequest =
@@ -129,6 +166,12 @@ export default function App() {
   }, [projects]);
 
   useEffect(() => {
+    localStorage.setItem('ui.side-panel-open', sideOpen ? '1' : '0');
+    localStorage.setItem('ui.side-panel-width', String(sideWidth));
+    localStorage.setItem('ui.side-panel', sidePanel);
+  }, [sideOpen, sideWidth, sidePanel]);
+
+  useEffect(() => {
     streamingRef.current = state.streaming;
   }, [state.streaming]);
 
@@ -141,6 +184,7 @@ export default function App() {
           const record = entry.record;
           if (record?.type === 'ready') {
             setPiVersion(record.pi?.version ?? null);
+            setPiShim(record.pi?.shim ?? null);
             // 新桥接不可能在跑上一轮，本地却挂着 streaming：旧桥接没了，且新桥接不会为它推 settled
             if (streamingRef.current) {
               dispatch({ type: 'interrupt_run' });
@@ -149,6 +193,17 @@ export default function App() {
           }
           if (record?.type === 'fatal') dispatch({ type: 'error', message: record.error?.message ?? '桥接初始化失败' });
           if (record?.type === 'event' && record.sessionKey === currentKey.current) {
+            if (record.event?.kind === 'extension_error') {
+              issueSeq.current += 1;
+              const issue: ExtensionIssue = {
+                seq: issueSeq.current,
+                at: Date.now(),
+                extensionPath: record.event.extensionPath ?? null,
+                hook: record.event.hook ?? null,
+                error: String(record.event.error ?? ''),
+              };
+              setIssues((prev) => [...prev.slice(-49), issue]);
+            }
             dispatch({ type: 'event', event: record.event });
           }
         },
@@ -156,7 +211,17 @@ export default function App() {
         onStatus: (status) => setBridge(status),
       })
       .then(() => BridgeClient.env())
-      .then((report) => alive && setEnv(report))
+      .then((report) => {
+        if (!alive) return;
+        setEnv(report);
+        // 版本检查是桥接自己的出站请求，失败只影响这一格，不升级成桥接错误
+        return client
+          .request<UpdateInfo>('update_check', {}, 20000)
+          .then((info) => {
+            if (alive) setUpdate(info);
+          })
+          .catch(() => undefined);
+      })
       .catch((error: unknown) => alive && dispatch({ type: 'error', message: messageOf(error) }));
 
     return () => {
@@ -181,6 +246,53 @@ export default function App() {
     if (bridge?.running) void refresh();
   }, [bridge?.running, refresh]);
 
+  // 会话快照与统计都只在两处重取：每轮结束、切到会话面板（流式期间取也是旧值）
+  const refreshMeta = useCallback(async () => {
+    const key = currentKey.current;
+    if (!key) return;
+    try {
+      const info = await client.request<MetaInfo>('meta', { key }, 60000);
+      if (currentKey.current === key) setMeta(info);
+    } catch {
+      // 会话已关闭或桥接重建：保留旧快照即可
+    }
+  }, [client]);
+
+  const wasStreaming = useRef(false);
+  useEffect(() => {
+    const previous = wasStreaming.current;
+    wasStreaming.current = state.streaming;
+    if (previous && !state.streaming) void refreshMeta();
+  }, [state.streaming, refreshMeta]);
+
+  useEffect(() => {
+    if (sidePanel === 'session') void refreshMeta();
+  }, [sidePanel, current?.key, refreshMeta]);
+
+  // 上下文按需读取：只有切到该面板才拉，避免每次开关侧栏都读一遍会话文件
+  const refreshContext = useCallback(async () => {
+    const key = currentKey.current;
+    if (!key) {
+      setContext(null);
+      setContextError(null);
+      return;
+    }
+    setContextLoading(true);
+    setContextError(null);
+    try {
+      const snapshot = await client.request<ContextSnapshot>('context_read', { key }, 60000);
+      if (currentKey.current === key) setContext(snapshot);
+    } catch (error) {
+      if (currentKey.current === key) setContextError(messageOf(error));
+    } finally {
+      setContextLoading(false);
+    }
+  }, [client]);
+
+  useEffect(() => {
+    if (sidePanel === 'context') void refreshContext();
+  }, [sidePanel, current?.key, refreshContext]);
+
   const open = useCallback(
     async (target?: SessionSummary, cwd?: string) => {
       const dir = target?.cwd ?? cwd;
@@ -191,6 +303,8 @@ export default function App() {
       setCurrent({ key, id: target?.id ?? null, title: target?.name || target?.preview || '新会话', cwd: dir });
       setCurrentPath(target?.path ?? null);
       setMeta(null);
+      setStartup(null);
+      setIssues([]);
       setOpening(Boolean(target));
       setOlderCursor(undefined);
       setHasOlder(false);
@@ -206,9 +320,10 @@ export default function App() {
         options.cwd = dir;
       }
       const openPromise = client
-        .request<{ sessionId: string | null }>('open', { key, options }, 90000)
+        .request<{ sessionId: string | null; startup?: StartupInfo | null }>('open', { key, options }, 90000)
         .then((opened) => {
           if (stale()) return;
+          setStartup(opened.startup ?? null);
           if (opened.sessionId) {
             setCurrent((value) => (value && value.key === key ? { ...value, id: opened.sessionId } : value));
           }
@@ -349,6 +464,34 @@ export default function App() {
       await refresh();
     },
     [client, current, open, refresh, sessions],
+  );
+
+  // 编辑只写副本：桥接造完副本并切过去之后，前端按新 sessionId 重新接管
+  const applyContext = useCallback(
+    async (edits: { sections: Record<string, string>; messages: Record<string, string> }) => {
+      if (!current) return;
+      setContextBusy(true);
+      try {
+        const result = await client.request<ContextApplyResult>(
+          'context_apply',
+          { key: current.key, edits },
+          300000,
+        );
+        await adoptSession(result.sessionId ?? null);
+        setContext(null);
+        const skipped = result.skipped?.length ?? 0;
+        notify(
+          skipped > 0
+            ? `已切换到副本：${result.applied.length} 处生效，${skipped} 处跳过`
+            : `已切换到副本：${result.applied.length} 处编辑生效`,
+        );
+      } catch (error) {
+        dispatch({ type: 'error', message: messageOf(error) });
+      } finally {
+        setContextBusy(false);
+      }
+    },
+    [client, current, adoptSession, notify],
   );
 
   // 不用 window.confirm：WebView 里脚本对话框行为不可靠，失败时会静默变成「什么都没发生」
@@ -831,9 +974,119 @@ export default function App() {
     handle.addEventListener('pointercancel', stop);
   };
 
+  const startSideResize = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    const handle = event.currentTarget;
+    const startX = event.clientX;
+    const startWidth = sideWidth;
+    handle.setPointerCapture(event.pointerId);
+    setSideResizing(true);
+
+    // 右侧栏向左生长：拖动方向与左侧栏相反
+    const onMove = (move: PointerEvent) => {
+      const next = Math.min(SIDE_MAX, Math.max(SIDE_MIN, startWidth - (move.clientX - startX)));
+      setSideWidth(Math.round(next));
+    };
+    const stop = () => {
+      setSideResizing(false);
+      handle.removeEventListener('pointermove', onMove);
+      handle.removeEventListener('pointerup', stop);
+      handle.removeEventListener('pointercancel', stop);
+      if (handle.hasPointerCapture(event.pointerId)) handle.releasePointerCapture(event.pointerId);
+    };
+
+    handle.addEventListener('pointermove', onMove);
+    handle.addEventListener('pointerup', stop);
+    handle.addEventListener('pointercancel', stop);
+  };
+
+  // 右侧栏面板注册表：面板按当前状态决定是否可用，内容各自按需取数
+  const sidePanels = useMemo<SidePanelItem[]>(
+    () => [
+      {
+        id: 'startup',
+        title: '启动信息',
+        icon: <Rocket />,
+        available: true,
+        render: () => (
+          <StartupPanel
+            guiVersion={guiVersion}
+            env={env}
+            bridge={bridge}
+            piVersion={piVersion}
+            piShim={piShim}
+            hasSession={Boolean(current)}
+            meta={meta}
+            update={update}
+          />
+        ),
+      },
+      {
+        id: 'session',
+        title: '会话',
+        icon: <Session />,
+        available: Boolean(current),
+        render: () => (
+          <SessionPanel
+            title={title}
+            cwd={current?.cwd ?? null}
+            opening={opening}
+            streaming={state.streaming}
+            startup={startup}
+            meta={meta}
+            issues={issues}
+          />
+        ),
+      },
+      {
+        id: 'context',
+        title: '上下文',
+        icon: <ContextEdit />,
+        available: Boolean(current),
+        render: () => (
+          <ContextPanel
+            context={context}
+            loading={contextLoading}
+            error={contextError}
+            busy={contextBusy}
+            streaming={state.streaming}
+            onReload={() => void refreshContext()}
+            onApply={(edits) => void applyContext(edits)}
+          />
+        ),
+      },
+    ],
+    [
+      guiVersion,
+      env,
+      bridge,
+      piVersion,
+      piShim,
+      current,
+      title,
+      opening,
+      startup,
+      meta,
+      issues,
+      update,
+      state.streaming,
+      context,
+      contextLoading,
+      contextError,
+      contextBusy,
+      refreshContext,
+      applyContext,
+    ],
+  );
+
   return (
     <div
-      className={'shell' + (sidebarOpen ? '' : ' is-collapsed') + (resizing ? ' is-resizing' : '')}
+      className={
+        'shell' +
+        (sidebarOpen ? '' : ' is-collapsed') +
+        (resizing || sideResizing ? ' is-resizing' : '')
+      }
       style={{ '--sidebar-w': `${sidebarWidth}px` } as CSSProperties}
     >
       <IconButton
@@ -860,6 +1113,7 @@ export default function App() {
           onRename={(session, name) => void renameSession(session, name)}
           onDelete={(session) => void removeSession(session)}
           onOpenFolder={(session) => void openSessionFolder(session)}
+          onOpenSettings={() => setSettingsOpen(true)}
         />
       </div>
 
@@ -868,6 +1122,7 @@ export default function App() {
           className="split-handle"
           role="separator"
           aria-orientation="vertical"
+          aria-label="调整侧栏宽度"
           aria-valuenow={sidebarWidth}
           aria-valuemin={SIDEBAR_MIN}
           aria-valuemax={SIDEBAR_MAX}
@@ -888,6 +1143,14 @@ export default function App() {
           cwd={current?.cwd}
           logsOpen={showLogs}
           onToggleLogs={() => setShowLogs((value) => !value)}
+          sideOpen={sideOpen}
+          onToggleSide={() => setSideOpen((value) => !value)}
+          context={meta?.stats?.context ?? null}
+          onOpenContext={() => {
+            // 无会话时面板会退回到启动信息，不做可用性判断
+            setSideOpen(true);
+            setSidePanel('session');
+          }}
         />
 
         {state.error && (
@@ -966,7 +1229,7 @@ export default function App() {
           )}
         </div>
 
-        <StatusBar bridge={bridge} env={env} piVersion={piVersion} state={state} />
+        <StatusBar bridge={bridge} env={env} piVersion={piVersion} update={update} state={state} />
 
         {extUiRequest && (
           <ExtUi
@@ -1025,6 +1288,44 @@ export default function App() {
           </div>
         )}
       </main>
+
+      {sideOpen && (
+        <div
+          className="split-handle"
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="调整右侧栏宽度"
+          aria-valuenow={sideWidth}
+          aria-valuemin={SIDE_MIN}
+          aria-valuemax={SIDE_MAX}
+          tabIndex={0}
+          onPointerDown={startSideResize}
+          onKeyDown={(event) => {
+            if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+            event.preventDefault();
+            const delta = event.key === 'ArrowLeft' ? 16 : -16;
+            setSideWidth((value) => Math.min(SIDE_MAX, Math.max(SIDE_MIN, value + delta)));
+          }}
+        />
+      )}
+
+      {sideOpen && (
+        <SidePanel
+          width={sideWidth}
+          items={sidePanels}
+          activeId={sidePanel}
+          onSelect={setSidePanel}
+        />
+      )}
+
+      {settingsOpen && (
+        <SettingsDialog
+          client={client}
+          cwd={current?.cwd ?? null}
+          models={meta?.models ?? []}
+          onClose={() => setSettingsOpen(false)}
+        />
+      )}
     </div>
   );
 }

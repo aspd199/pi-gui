@@ -57,6 +57,9 @@ async function linesBefore(file, before, need) {
   return lines.filter((line) => line.end <= end);
 }
 
+/**
+ * @param {{ path?: string, before?: number, limit?: number }} [options]
+ */
 export async function readHistoryPage({ path: target, before, limit = DEFAULT_LIMIT } = {}) {
   const file = sessionFileOf(target);
   const max = Math.max(1, Math.min(Number(limit) || DEFAULT_LIMIT, 500));

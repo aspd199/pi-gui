@@ -6,6 +6,7 @@ import { BridgeError, ErrorCode } from './errors.js';
 import { resolvePi } from './resolve-pi.js';
 import { createLogger } from './logger.js';
 import { setSessionRoots, setUserCwd } from './sessions.js';
+import { checkForUpdate } from './update-check.js';
 
 const logger = createLogger();
 logger.info('host 启动 pid=' + process.pid);
@@ -55,9 +56,15 @@ const manager = new SessionManager({
   // prompt 触发的自动重建没有经过 open 请求，监听器只能从这里补
   onEventFor: (key) => (ev) => write(event(key, ev)),
 });
-const dispatch = createDispatcher(manager, { onEvent: (env) => write(env) });
+const dispatch = createDispatcher(manager, {
+  onEvent: (env) => write(env),
+  piVersion: piInfo.version,
+});
 
 write({ type: 'ready', pid: process.pid, pi: { version: piInfo.version, shim: piInfo.shim } });
+
+// 启动后异步查一次新版本，前端取 update_check 时直接命中缓存；失败静默
+void checkForUpdate({ current: piInfo.version }).catch(() => undefined);
 
 let buffer = '';
 let closing = false;

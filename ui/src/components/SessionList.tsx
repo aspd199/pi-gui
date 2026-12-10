@@ -8,6 +8,7 @@ import {
   ChevronDown,
   ChevronRight,
   FolderPlus,
+  Gear,
   More,
   Plus,
   Refresh,
@@ -126,6 +127,7 @@ export function SessionList({
   onRename,
   onDelete,
   onOpenFolder,
+  onOpenSettings,
 }: {
   sessions: SessionSummary[];
   projects: Project[];
@@ -141,6 +143,7 @@ export function SessionList({
   onRename: (session: SessionSummary, name: string) => void;
   onDelete: (session: SessionSummary) => void;
   onOpenFolder: (session: SessionSummary) => void;
+  onOpenSettings: () => void;
 }) {
   const [searchOpen, setSearchOpen] = useState(false);
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
@@ -533,7 +536,18 @@ export function SessionList({
 
       <footer className="sidebar-footer">
         <span>{total} 个会话</span>
-        <span className="sidebar-footer-note">由 pi 管理</span>
+        <span className="sidebar-footer-end">
+          <span className="sidebar-footer-note">由 pi 管理</span>
+          <button
+            type="button"
+            className="sidebar-gear"
+            aria-label="设置"
+            title="设置"
+            onClick={onOpenSettings}
+          >
+            <Gear size={14} />
+          </button>
+        </span>
       </footer>
 
       {menu &&

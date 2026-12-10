@@ -5,6 +5,7 @@ export const ErrorCode = Object.freeze({
   TIMEOUT: 'TIMEOUT',
   PROCESS_EXITED: 'PROCESS_EXITED',
   BAD_STATE: 'BAD_STATE',
+  CONFLICT: 'CONFLICT',
   UNKNOWN: 'UNKNOWN',
 });
 

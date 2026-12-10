@@ -1,5 +1,6 @@
 import { BridgeError, ErrorCode, normalizeError, withTimeout } from './errors.js';
 import { loadSdk, resolvePi } from './resolve-pi.js';
+import { readContext, writeEditedCopy } from './context.js';
 
 export const SessionState = Object.freeze({
   IDLE: 'idle',
@@ -57,6 +58,15 @@ export function mapEvent(raw) {
       return { kind: 'tool_end', tool: raw.toolName, callId: raw.toolCallId, raw };
     case 'extension_ui_request':
       return { kind: 'ui', method: raw.method, payload: raw, raw };
+    case 'extension_error':
+      // rpc-mode 直接 output 这一帧（不走 session.subscribe），字段为 extensionPath / event / error
+      return {
+        kind: 'extension_error',
+        extensionPath: raw.extensionPath ?? null,
+        hook: raw.event ?? null,
+        error: String(raw.error ?? ''),
+        raw: { type: raw.type },
+      };
     default:
       return null;
   }
@@ -91,6 +101,8 @@ export class PiSession {
   #resumeId = null;
   #watchdog = null;
   #stdinChain = Promise.resolve();
+  /** @type {{ args?: string[], cwd?: string | null, startedAt?: number, readyAt?: number, durationMs?: number, resumed?: boolean } | null} */
+  #startup = null;
 
   constructor(key, options = {}) {
     this.#key = key;
@@ -121,6 +133,11 @@ export class PiSession {
     return [...this.#pendingUi.values()];
   }
 
+  // 最近一次启动的实况：参数、工作目录、耗时。已就绪的会话再次 start() 不会覆盖它
+  get startup() {
+    return this.#startup;
+  }
+
   on(listener) {
     this.#listeners.add(listener);
     return () => this.#listeners.delete(listener);
@@ -129,6 +146,7 @@ export class PiSession {
   async start() {
     if (this.#state === SessionState.READY || this.#state === SessionState.STREAMING) return this;
     this.#setState(SessionState.STARTING);
+    const startedAt = Date.now();
     try {
       const client = await this.#ensureClient();
       await withTimeout(client.start(), this.#options.startTimeoutMs ?? 20000, 'pi 启动');
@@ -137,6 +155,13 @@ export class PiSession {
       this.#sessionFile = state?.sessionFile ?? null;
       if (this.#sessionId) this.#resumeId = this.#sessionId;
       this.#setState(SessionState.READY);
+      const readyAt = Date.now();
+      this.#startup = {
+        ...(this.#startup ?? {}),
+        startedAt,
+        readyAt,
+        durationMs: readyAt - startedAt,
+      };
       this.#emit({ kind: 'ready', sessionId: this.#sessionId });
       return this;
     } catch (err) {
@@ -306,6 +331,51 @@ export class PiSession {
     return client.getTree();
   }
 
+  async #contextSource() {
+    const client = await this.#ensureClient();
+    const state = await client.getState();
+    const sessionFile = state?.sessionFile ?? this.#sessionFile;
+    if (!sessionFile) {
+      throw new BridgeError(ErrorCode.BAD_STATE, '会话还没有落盘，先发一条消息再编辑上下文');
+    }
+    const tree = await client.getTree();
+    return { client, sessionFile, leafId: tree?.leafId ?? null };
+  }
+
+  async contextRead() {
+    const { sessionFile, leafId } = await this.#contextSource();
+    const { branch, header, ...context } = readContext(sessionFile, leafId);
+    return context;
+  }
+
+  // 副本先落盘再切换：写坏或校验失败时只删副本，原会话始终只读
+  async contextApply(edits) {
+    if (this.#state === SessionState.STREAMING) {
+      throw new BridgeError(ErrorCode.BAD_STATE, `会话 ${this.#key} 正在运行，需先中断再应用上下文编辑`);
+    }
+    const { client, sessionFile, leafId } = await this.#contextSource();
+    const context = readContext(sessionFile, leafId);
+    const copy = writeEditedCopy({
+      sourcePath: sessionFile,
+      header: context.header,
+      branch: context.branch,
+      edits,
+    });
+    try {
+      const switched = await withTimeout(
+        client.switchSession(copy.path),
+        this.#options.forkTimeoutMs ?? 60000,
+        '切换到副本会话',
+      );
+      if (switched?.cancelled) {
+        throw new BridgeError(ErrorCode.COMMAND_FAILED, '切换副本被扩展取消，副本已保留但未启用');
+      }
+    } catch (err) {
+      throw normalizeError(err, ErrorCode.COMMAND_FAILED);
+    }
+    return { ...copy, ...(await this.#syncIdentity()) };
+  }
+
   // RpcClient 1.7 没有公开的扩展 UI 回应方法，只能直接往子进程 stdin 写 extension_ui_response 帧。
   // 不能进 manager 的 prompt 队列：prompt 会一直等 settled，排在其后的回应永远发不出去。
   async respondUi(id, response = {}) {
@@ -351,11 +421,13 @@ export class PiSession {
 
   async meta() {
     const client = await this.#ensureClient();
-    const [state, models, thinkingLevels, commands] = await Promise.all([
+    const [state, models, thinkingLevels, commands, stats] = await Promise.all([
       client.getState(),
       client.getAvailableModels(),
       client.getAvailableThinkingLevels(),
       client.getCommands(),
+      // 统计与 state 分开取：get_session_stats 要遍历会话条目，失败不应拖垮整个 meta
+      client.getSessionStats().catch(() => null),
     ]);
     return {
       model: toModelInfo(state?.model),
@@ -366,7 +438,54 @@ export class PiSession {
         name: command.name,
         description: command.description ?? '',
         source: command.source ?? 'extension',
+        // sourceInfo 是资源来源（路径 / 作用域 / 包来源），启动信息面板按它分组展示
+        sourceInfo: command.sourceInfo
+          ? {
+              path: command.sourceInfo.path ?? '',
+              source: command.sourceInfo.source ?? '',
+              scope: command.sourceInfo.scope ?? '',
+              origin: command.sourceInfo.origin ?? '',
+            }
+          : null,
       })),
+      session: {
+        sessionId: state?.sessionId ?? null,
+        sessionFile: state?.sessionFile ?? null,
+        sessionName: state?.sessionName ?? null,
+        messageCount: state?.messageCount ?? 0,
+        pendingMessageCount: state?.pendingMessageCount ?? 0,
+        autoCompaction: state?.autoCompactionEnabled ?? false,
+        steeringMode: state?.steeringMode ?? '',
+        followUpMode: state?.followUpMode ?? '',
+        streaming: state?.isStreaming ?? false,
+        compacting: state?.isCompacting ?? false,
+      },
+      stats: stats
+        ? {
+            tokens: {
+              input: stats.tokens?.input ?? 0,
+              output: stats.tokens?.output ?? 0,
+              cacheRead: stats.tokens?.cacheRead ?? 0,
+              cacheWrite: stats.tokens?.cacheWrite ?? 0,
+              total: stats.tokens?.total ?? 0,
+            },
+            cost: stats.cost ?? 0,
+            context: stats.contextUsage
+              ? {
+                  tokens: stats.contextUsage.tokens ?? null,
+                  contextWindow: stats.contextUsage.contextWindow ?? 0,
+                  percent: stats.contextUsage.percent ?? null,
+                }
+              : null,
+            messages: {
+              user: stats.userMessages ?? 0,
+              assistant: stats.assistantMessages ?? 0,
+              total: stats.totalMessages ?? 0,
+            },
+            toolCalls: stats.toolCalls ?? 0,
+            toolResults: stats.toolResults ?? 0,
+          }
+        : null,
     };
   }
 
@@ -401,6 +520,10 @@ export class PiSession {
     if (typeof RpcClient !== 'function') {
       throw new BridgeError(ErrorCode.PI_START_FAILED, 'SDK 未导出 RpcClient');
     }
+    const args = resolveArgs({
+      ...this.#options,
+      sessionId: this.#options.sessionId || this.#resumeId || undefined,
+    });
     const client = new RpcClient({
       cliPath: piInfo.cliEntry,
       cwd: this.#options.cwd,
@@ -408,8 +531,14 @@ export class PiSession {
       provider: this.#options.provider,
       model: this.#options.model,
       // 重建时用恢复点接回原会话；#discardClient 只清当前 id，不动恢复点
-      args: resolveArgs({ ...this.#options, sessionId: this.#options.sessionId || this.#resumeId || undefined }),
+      args,
     });
+    this.#startup = {
+      ...(this.#startup ?? {}),
+      args,
+      cwd: this.#options.cwd ?? null,
+      resumed: Boolean(this.#options.sessionId || this.#resumeId),
+    };
     // 订阅必须早于任何 prompt，否则会漏掉 message_start 与极快的 agent_settled
     this.#unsubscribe = client.onEvent((raw) => this.#handleRaw(raw));
     this.#client = client;
