@@ -1,6 +1,7 @@
 # 项目文档
 *.md
 !README.md
+!CHANGELOG.md
 
 # 敏感文件
 .env

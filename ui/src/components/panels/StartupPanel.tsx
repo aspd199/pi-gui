@@ -16,29 +16,28 @@ function Row({ label, value }: { label: string; value: string }) {
   );
 }
 
-function CommandGroup({
-  title,
-  commands,
-  format,
-}: {
-  title: string;
-  commands: CommandInfo[];
-  format: (name: string) => string;
-}) {
+interface ResourceItem {
+  key: string;
+  name: string;
+  description?: string | null;
+  detail?: string | null;
+}
+
+function ResourceGroup({ title, items }: { title: string; items: ResourceItem[] }) {
   return (
     <details className="panel-group">
       <summary>
-        {title} · {commands.length}
+        {title} · {items.length}
       </summary>
-      {commands.length === 0 ? (
+      {items.length === 0 ? (
         <p className="panel-note">无</p>
       ) : (
         <ul className="panel-list">
-          {commands.map((command) => (
-            <li key={`${command.source}:${command.name}`}>
-              <div className="panel-item-name">{format(command.name)}</div>
-              {command.description && <div className="panel-item-desc">{command.description}</div>}
-              {command.sourceInfo?.path && <div className="panel-item-path">{command.sourceInfo.path}</div>}
+          {items.map((item) => (
+            <li key={item.key}>
+              <div className="panel-item-name">{item.name}</div>
+              {item.description && <div className="panel-item-desc">{item.description}</div>}
+              {item.detail && <div className="panel-item-path">{item.detail}</div>}
             </li>
           ))}
         </ul>
@@ -46,6 +45,26 @@ function CommandGroup({
     </details>
   );
 }
+
+function commandItems(commands: CommandInfo[]): ResourceItem[] {
+  return commands.map((command) => ({
+    key: `${command.source}:${command.name}`,
+    name: `/${command.name}`,
+    description: command.description,
+    detail: command.sourceInfo?.path ?? null,
+  }));
+}
+
+function reachLabel(reach: string): string {
+  return reach === 'direct' ? '直接声明' : reach;
+}
+
+const TOOL_PROVIDER_LABEL: Record<string, string> = {
+  builtin: '内置',
+  codemode: '内置扩展 codemode',
+  'tool-search': '内置扩展 tool-search',
+  extension: '扩展',
+};
 
 export function StartupPanel({
   guiVersion,
@@ -69,6 +88,18 @@ export function StartupPanel({
   const skills = (meta?.commands ?? []).filter((command) => command.source === 'skill');
   const prompts = (meta?.commands ?? []).filter((command) => command.source === 'prompt');
   const extensionCommands = (meta?.commands ?? []).filter((command) => command.source === 'extension');
+  const runtime = meta?.runtime ?? null;
+  const toolItems: ResourceItem[] = (runtime?.tools ?? []).map((tool) => ({
+    key: tool.name,
+    name: `${tool.name}（${TOOL_PROVIDER_LABEL[tool.provider] ?? tool.provider}）`,
+    description: tool.description,
+  }));
+  const mcpItems: ResourceItem[] = (runtime?.mcpServers ?? []).map((server) => ({
+    key: server.name,
+    name: server.name,
+    description: [reachLabel(server.reach), server.description].filter(Boolean).join(' · '),
+    detail: server.tools.length > 0 ? `工具：${server.tools.join('、')}` : null,
+  }));
 
   const bridgeText = bridge?.error
     ? '出错：' + bridge.error
@@ -99,9 +130,20 @@ export function StartupPanel({
             <p className="panel-note">正在读取…</p>
           ) : (
             <>
-              <CommandGroup title="Skills" commands={skills} format={(name) => `/${name}`} />
-              <CommandGroup title="Prompts" commands={prompts} format={(name) => `/${name}`} />
-              <CommandGroup title="扩展命令" commands={extensionCommands} format={(name) => `/${name}`} />
+              <ResourceGroup title="Skills" items={commandItems(skills)} />
+              <ResourceGroup title="Prompts" items={commandItems(prompts)} />
+              <ResourceGroup title="扩展命令" items={commandItems(extensionCommands)} />
+              {runtime ? (
+                <>
+                  <ResourceGroup title="工具" items={toolItems} />
+                  <ResourceGroup title="MCP 服务器" items={mcpItems} />
+                  {runtime.mcpOmitted > 0 && (
+                    <p className="panel-note">另有 {runtime.mcpOmitted} 个 MCP 服务器超出提示段长度上限，未列出</p>
+                  )}
+                </>
+              ) : (
+                <p className="panel-note">工具与 MCP 服务器：会话尚未落盘，发送首条消息后可见</p>
+              )}
             </>
           )}
         </section>

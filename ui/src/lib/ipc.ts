@@ -1,6 +1,29 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 
+import { MUTATING_METHODS } from '../../../bridge/contract.js';
+import type { RuntimeInfo } from '../../../bridge/contract.js';
+
+export { Method, MUTATING_METHODS } from '../../../bridge/contract.js';
+export type {
+  ConfigFileInfo,
+  McpFileInfo,
+  ConfigResourceItem,
+  ConfigResourceDir,
+  ConfigResourceKind,
+  ConfigResources,
+  ConfigSnapshot,
+  ConfigWriteResult,
+  ConfigScope,
+  ConfigSource,
+  ConfigSchemaField,
+  ConfigRevealTarget,
+  RuntimeTool,
+  RuntimeMcpReach,
+  RuntimeMcpServer,
+  RuntimeInfo,
+} from '../../../bridge/contract.js';
+
 export interface JournalEntry {
   seq: number;
   record: any;
@@ -92,6 +115,8 @@ export interface MetaInfo {
   models: ModelInfo[];
   thinkingLevels: string[];
   commands: CommandInfo[];
+  // 工具与 MCP 来自会话记录的系统消息；会话尚未落盘时为 null
+  runtime?: RuntimeInfo | null;
   session?: SessionInfo;
   stats?: SessionStats | null;
 }
@@ -122,6 +147,22 @@ export interface ContextSection {
   length: number;
 }
 
+export interface ContextCompaction {
+  entryId: string;
+  timestamp: string | null;
+  tokensBefore: number | null;
+  firstKeptEntryId: string | null;
+  summary: string;
+}
+
+export interface ContextBlock {
+  index: number;
+  type: string;
+  text: string;
+  editable: boolean;
+  reason: string | null;
+}
+
 export interface ContextMessage {
   entryId: string;
   index: number;
@@ -131,6 +172,8 @@ export interface ContextMessage {
   editable: boolean;
   reason: string | null;
   tools: string[];
+  compacted: boolean;
+  blocks: ContextBlock[];
 }
 
 export interface ContextSnapshot {
@@ -138,20 +181,28 @@ export interface ContextSnapshot {
   sessionId: string;
   cwd: string | null;
   leafId: string | null;
+  compaction: ContextCompaction | null;
   system: { sections: ContextSection[]; forcedContent: string | null };
   messages: ContextMessage[];
 }
 
+export interface ContextMessageEdit {
+  text?: string;
+  remove?: boolean;
+  blocks?: Record<string, string>;
+}
+
 export interface ContextEdits {
   sections?: Record<string, string>;
-  messages?: Record<string, string>;
+  messages?: Record<string, ContextMessageEdit>;
+  prune?: boolean;
 }
 
 export interface ContextApplyResult {
   path: string;
   sessionId: string;
   entryCount: number;
-  applied: Array<{ kind: string; entryId?: string; names?: string[]; remove?: boolean }>;
+  applied: Array<{ kind: string; entryId?: string; names?: string[]; remove?: boolean; removed?: number }>;
   skipped: Array<{ entryId: string; reason: string }>;
   sessionFile?: string | null;
 }
@@ -171,88 +222,44 @@ export interface ImagePayload {
   mimeType: string;
 }
 
-// 单个配置文件的状态；text/doc 为解析后的原文与对象，error 非空表示磁盘上的 JSON 已损坏
-export interface ConfigFileInfo {
-  path: string;
-  exists: boolean;
-  sha256: string | null;
-  size: number;
-  mtimeMs: number;
-  indentation: string;
-  error: string | null;
-  text: string | null;
-  doc: Record<string, any> | null;
-}
-
-// mcp.json 可能含明文令牌，桥接只回结构与服务器名
-export interface McpFileInfo {
-  path: string;
-  exists: boolean;
-  sha256: string | null;
-  error: string | null;
-  servers: string[];
-}
-
-export interface ConfigResourceItem {
-  name: string;
-  kind: 'file' | 'dir';
-  path: string;
-  size: number;
-  mtimeMs: number;
-}
-
-export interface ConfigResourceDir {
-  path: string;
-  scope: ConfigScope;
-  exists: boolean;
-  error: string | null;
-  items: ConfigResourceItem[];
-}
-
-export type ConfigResourceKind = 'extensions' | 'skills' | 'prompts';
-
-export type ConfigResources = Record<
-  ConfigResourceKind,
-  { global: ConfigResourceDir; project: ConfigResourceDir | null }
->;
-
-export interface ConfigSnapshot {
-  agentDir: string;
-  guiDir: string;
-  cwd: string | null;
-  piVersion: string;
-  settings: {
-    global: ConfigFileInfo;
-    project: ConfigFileInfo | null;
-    effective: Record<string, any>;
-  };
-  mcp: { global: McpFileInfo; project: McpFileInfo | null };
-  schemaKeys: string[];
-  defaults: Record<string, any>;
-  resources: ConfigResources;
-}
-
-export interface ConfigWriteResult {
-  ok: boolean;
-  path: string;
-  sha256: string;
-  backup: string | null;
-}
-
-export type ConfigScope = 'global' | 'project';
-
 interface Handlers {
   onRecord: (entry: JournalEntry) => void;
   onLog: (line: LogLine) => void;
   onStatus: (status: BridgeStatus) => void;
 }
 
-type Waiter = { resolve: (value: any) => void; reject: (error: Error) => void; timer: number };
+type Waiter = {
+  resolve: (value: any) => void;
+  reject: (error: Error) => void;
+  timer: number;
+  method: string;
+  mutating: boolean;
+};
+
+// 请求错误：code 用于区分「桥接中断且写类方法结果未知」与普通失败
+export class BridgeRequestError extends Error {
+  readonly code: string;
+  readonly method: string;
+
+  constructor(code: string, message: string, method: string) {
+    super(message);
+    this.name = 'BridgeRequestError';
+    this.code = code;
+    this.method = method;
+  }
+}
+
+export const isOutcomeUnknown = (error: unknown): boolean =>
+  error instanceof BridgeRequestError && error.code === 'OUTCOME_UNKNOWN';
+
+const MUTATING = new Set<string>(MUTATING_METHODS);
 
 export class BridgeClient {
   #pending = new Map<string, Waiter>();
   #seq = 0;
   #counter = 0;
+  #epoch = 0;
+  #pid: number | null = null;
   #handlers: Handlers | null = null;
   #unlisten: Array<() => void> = [];
   // 回放未到齐前先攒实时记录，否则实时帧抬高 seq 后，中间段会被当成重复丢掉
@@ -263,7 +270,12 @@ export class BridgeClient {
     this.#liveBuffer = [];
     this.#unlisten.push(await listen<JournalEntry>('bridge://record', (event) => this.#accept(event.payload)));
     this.#unlisten.push(await listen<LogLine>('bridge://log', (event) => handlers.onLog(event.payload)));
-    this.#unlisten.push(await listen<BridgeStatus>('bridge://status', (event) => handlers.onStatus(event.payload)));
+    this.#unlisten.push(
+      await listen<BridgeStatus>('bridge://status', (event) => {
+        this.#noteStatus(event.payload);
+        handlers.onStatus(event.payload);
+      }),
+    );
 
     const backlog = await invoke<JournalEntry[]>('bridge_records', { since: 0 });
     const buffered = this.#liveBuffer ?? [];
@@ -271,13 +283,52 @@ export class BridgeClient {
     const merged = [...backlog, ...buffered].sort((a, b) => a.seq - b.seq);
     for (const entry of merged) this.#accept(entry);
 
-    handlers.onStatus(await invoke<BridgeStatus>('bridge_status'));
+    const status = await invoke<BridgeStatus>('bridge_status');
+    this.#noteStatus(status);
+    handlers.onStatus(status);
   }
 
   disconnect(): void {
     for (const off of this.#unlisten) off();
     this.#unlisten = [];
     this.#liveBuffer = null;
+  }
+
+  #noteStatus(status: BridgeStatus): void {
+    if (!status.running) {
+      this.#notePid(null);
+      return;
+    }
+    if (typeof status.pid === 'number') this.#notePid(status.pid);
+  }
+
+  // 桥接进程身份变化（退出、重启）时递增 epoch，并把挂起请求按方法类别收尾
+  #notePid(pid: number | null): void {
+    if (pid === this.#pid) return;
+    this.#pid = pid;
+    this.#epoch += 1;
+    this.#failPending();
+  }
+
+  #failPending(): void {
+    const waiters = [...this.#pending.values()];
+    this.#pending.clear();
+    for (const waiter of waiters) {
+      clearTimeout(waiter.timer);
+      if (waiter.mutating) {
+        waiter.reject(
+          new BridgeRequestError(
+            'OUTCOME_UNKNOWN',
+            `桥接已中断，${waiter.method} 的结果未知，请核实后再重试`,
+            waiter.method,
+          ),
+        );
+      } else {
+        waiter.reject(
+          new BridgeRequestError('BRIDGE_LOST', `桥接已中断，${waiter.method} 未完成`, waiter.method),
+        );
+      }
+    }
   }
 
   #accept(entry: JournalEntry): void {
@@ -290,13 +341,22 @@ export class BridgeClient {
     this.#seq = entry.seq;
 
     const record = entry.record;
+    if (record?.type === 'ready' && typeof record.pid === 'number') this.#notePid(record.pid);
     if (record?.type === 'response') {
       const waiter = this.#pending.get(record.id);
       if (waiter) {
         this.#pending.delete(record.id);
         clearTimeout(waiter.timer);
         if (record.ok) waiter.resolve(record.result);
-        else waiter.reject(new Error(`${record.error?.code ?? 'UNKNOWN'}: ${record.error?.message ?? ''}`));
+        else {
+          waiter.reject(
+            new BridgeRequestError(
+              record.error?.code ?? 'UNKNOWN',
+              record.error?.message ?? '',
+              waiter.method,
+            ),
+          );
+        }
       }
       return;
     }
@@ -305,12 +365,23 @@ export class BridgeClient {
 
   request<T>(method: string, params: unknown, timeoutMs = 180000): Promise<T> {
     const id = `w${(this.#counter += 1)}`;
+    const mutating = MUTATING.has(method);
     const promise = new Promise<T>((resolve, reject) => {
       const timer = window.setTimeout(() => {
         this.#pending.delete(id);
-        reject(new Error(`${method} 超时`));
+        if (mutating) {
+          reject(
+            new BridgeRequestError(
+              'OUTCOME_UNKNOWN',
+              `${method} 超时，执行结果未知，请核实后再重试`,
+              method,
+            ),
+          );
+        } else {
+          reject(new BridgeRequestError('TIMEOUT', `${method} 超时`, method));
+        }
       }, timeoutMs);
-      this.#pending.set(id, { resolve: resolve as (value: any) => void, reject, timer });
+      this.#pending.set(id, { resolve: resolve as (value: any) => void, reject, timer, method, mutating });
     });
 
     invoke('bridge_send', { request: { id, method, params } }).catch((error: unknown) => {
@@ -318,7 +389,7 @@ export class BridgeClient {
       if (!waiter) return;
       clearTimeout(waiter.timer);
       this.#pending.delete(id);
-      waiter.reject(new Error(String(error)));
+      waiter.reject(new BridgeRequestError('BRIDGE_LOST', String(error), method));
     });
 
     return promise;

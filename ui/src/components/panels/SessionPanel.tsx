@@ -16,6 +16,15 @@ function count(value: number): string {
   return value.toLocaleString('zh-CN');
 }
 
+// 命中率按提示 token 口径：input 已由各 provider 适配层扣除缓存部分，分母为 input + cacheRead + cacheWrite
+function cacheHitRate(stats: SessionStats): string {
+  const { input, cacheRead, cacheWrite } = stats.tokens;
+  if (cacheRead + cacheWrite === 0) return '—（无缓存数据）';
+  const promptTokens = input + cacheRead + cacheWrite;
+  if (promptTokens <= 0) return '—';
+  return `${((cacheRead / promptTokens) * 100).toFixed(1)}%`;
+}
+
 function Row({ label, value }: { label: string; value: string }) {
   return (
     <>
@@ -108,6 +117,7 @@ export function SessionPanel({
             <Row label="输出" value={count(stats.tokens.output)} />
             <Row label="缓存读" value={count(stats.tokens.cacheRead)} />
             <Row label="缓存写" value={count(stats.tokens.cacheWrite)} />
+            <Row label="缓存命中率" value={cacheHitRate(stats)} />
             <Row label="合计 token" value={count(stats.tokens.total)} />
             <Row label="费用" value={`$${stats.cost.toFixed(4)}`} />
             <Row label="用户消息" value={count(stats.messages.user)} />

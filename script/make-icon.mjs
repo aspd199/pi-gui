@@ -1,5 +1,6 @@
 // 三色方笔 π 图标（32bpp DIB，超采样，无外部依赖）
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 
 const SIZES = [16, 32, 48, 64, 128, 256];
@@ -185,7 +186,7 @@ const icoFile = path.join(outDir, 'icon.ico');
 writeIco(icoFile, SIZES);
 console.log('written ' + icoFile + ' ' + fs.statSync(icoFile).size + ' bytes');
 
-const previewDir = path.join(root, '.tmp');
+const previewDir = path.join(os.tmpdir(), '_pi-gui');
 fs.mkdirSync(previewDir, { recursive: true });
 const previewFile = path.join(previewDir, 'icon-preview.bmp');
 writeBmp(previewFile, 256);

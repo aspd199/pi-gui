@@ -31,21 +31,51 @@ function toolNamesOf(message) {
   return [...names];
 }
 
-// 可编辑性由协议约束决定，不是内容判断：改动会破坏 tool_call 配对或 system 结构的，一律只读
-function classify(message) {
+function messageRoleReason(role) {
+  if (role === 'system') return '系统提示';
+  if (role === 'toolResult') return '工具结果';
+  if (role !== 'user' && role !== 'assistant') return '不支持的消息类型';
+  return null;
+}
+
+function blockText(block) {
+  if (block?.type === TEXT) return String(block.text ?? '');
+  if (block?.type === 'thinking') return String(block.thinking ?? '');
+  if (block?.type === 'toolCall' || block?.type === 'tool_call') {
+    const args = block.arguments === undefined ? '' : `(${JSON.stringify(block.arguments)})`;
+    return `${String(block.name ?? '')}${args}`;
+  }
+  return '';
+}
+
+function blockReason(type) {
+  if (type === 'thinking') return '思考块';
+  if (type === 'image') return '图片';
+  if (type === 'toolCall' || type === 'tool_call') return '工具调用';
+  return '非文本块';
+}
+
+// 消息内每个 content block 的可编辑性：只有 user / assistant 的 text 块可单独编辑，
+// thinking、toolCall、image 及其它块只读并原样保留
+function blockList(message) {
+  const isMessage = Boolean(message) && typeof message === 'object';
+  const roleReason = isMessage ? messageRoleReason(message.role) : '非消息条目';
+  return blocksOf(message?.content).map((block, index) => {
+    const type = typeof block?.type === 'string' ? block.type : 'unknown';
+    if (roleReason) return { index, type, text: blockText(block), editable: false, reason: roleReason };
+    if (type === TEXT) return { index, type, text: String(block.text ?? ''), editable: true, reason: null };
+    return { index, type, text: blockText(block), editable: false, reason: blockReason(type) };
+  });
+}
+
+function classify(message, blocks) {
   if (!message || typeof message !== 'object') return { editable: false, reason: '非消息条目', tools: [] };
   const tools = toolNamesOf(message);
-  const verdict = (reason) => ({ editable: false, reason, tools });
-  if (message.role === 'system') return verdict('系统提示');
-  if (message.role === 'toolResult') return verdict('工具结果');
-  if (message.role !== 'user' && message.role !== 'assistant') return verdict('不支持的消息类型');
-  const blocks = blocksOf(message.content);
-  if (blocks.some((block) => block?.type === 'image')) return verdict('含图片');
-  if (blocks.some((block) => block?.type === 'toolCall' || block?.type === 'tool_call')) return verdict('含工具调用');
-  const texts = blocks.filter((block) => block?.type === TEXT);
-  if (texts.length === 0) return verdict('无文本');
-  if (texts.length > 1) return { editable: false, reason: '多个文本段', tools };
-  return { editable: true, reason: null, tools };
+  const list = blocks ?? blockList(message);
+  if (list.some((block) => block.editable)) return { editable: true, reason: null, tools };
+  const roleReason = messageRoleReason(message.role);
+  if (roleReason) return { editable: false, reason: roleReason, tools };
+  return { editable: false, reason: '无文本', tools };
 }
 
 function parseLines(raw) {
@@ -61,7 +91,7 @@ function parseLines(raw) {
     });
 }
 
-export function readContext(sessionFile, leafId) {
+function loadSession(sessionFile, leafId) {
   const records = parseLines(readFileSync(sessionFile, 'utf8'));
   if (records.length === 0) throw new Error('会话文件为空');
   const [header, ...entries] = records;
@@ -78,6 +108,34 @@ export function readContext(sessionFile, leafId) {
     cursor = entry.parentId ?? null;
   }
   branch.reverse();
+  return { header, branch };
+}
+
+// 与 pi 的 buildContextEntries 一致：最新 compaction 之前的条目只保留 firstKeptEntryId（含）之后的部分，
+// 更早的条目被摘要替代，不再进入模型上下文
+function compactionState(branch) {
+  let index = -1;
+  for (let i = 0; i < branch.length; i += 1) {
+    if (branch[i].type === 'compaction') index = i;
+  }
+  if (index < 0) return null;
+  const entry = branch[index];
+  let keptIndex = -1;
+  for (let i = 0; i < index; i += 1) {
+    if (branch[i].id === entry.firstKeptEntryId) {
+      keptIndex = i;
+      break;
+    }
+  }
+  const cutoff = keptIndex >= 0 ? keptIndex : index;
+  const skipped = new Set();
+  for (let i = 0; i < cutoff; i += 1) skipped.add(branch[i].id);
+  return { entry, index, skipped };
+}
+
+export function readContext(sessionFile, leafId) {
+  const { header, branch } = loadSession(sessionFile, leafId);
+  const compaction = compactionState(branch);
 
   const sections = new Map();
   const contentParts = [];
@@ -97,7 +155,14 @@ export function readContext(sessionFile, leafId) {
   for (const entry of branch) {
     if (entry.type !== 'message') continue;
     index += 1;
-    const { editable, reason, tools } = classify(entry.message);
+    const compacted = Boolean(compaction && compaction.skipped.has(entry.id));
+    let blocks = blockList(entry.message);
+    if (compacted) {
+      blocks = blocks.map((block) => ({ ...block, editable: false, reason: '已被压缩摘要替代' }));
+    }
+    const classified = classify(entry.message, blocks);
+    const editable = compacted ? false : classified.editable;
+    const reason = compacted ? '已被压缩摘要替代' : classified.reason;
     messages.push({
       entryId: entry.id,
       index,
@@ -106,7 +171,9 @@ export function readContext(sessionFile, leafId) {
       text: textOf(entry.message?.content),
       editable,
       reason,
-      tools,
+      tools: classified.tools,
+      compacted,
+      blocks,
     });
   }
 
@@ -117,12 +184,125 @@ export function readContext(sessionFile, leafId) {
     leafId: branch[branch.length - 1]?.id ?? null,
     header,
     branch,
+    compaction: compaction
+      ? {
+          entryId: compaction.entry.id,
+          timestamp: compaction.entry.timestamp ?? null,
+          tokensBefore: typeof compaction.entry.tokensBefore === 'number' ? compaction.entry.tokensBefore : null,
+          firstKeptEntryId: typeof compaction.entry.firstKeptEntryId === 'string' ? compaction.entry.firstKeptEntryId : null,
+          summary: String(compaction.entry.summary ?? ''),
+        }
+      : null,
     system: {
       sections: [...sections].map(([name, text]) => ({ name, text, length: text.length })),
       forcedContent: contentParts.length > 0 ? contentParts.join('\n') : null,
     },
     messages,
   };
+}
+
+const MCP_TOOL_NAME = /^mcp__(.+?)__(.+)$/;
+// pi 的 MCP 扩展写的 mcp_servers 段：每行 `- mcp__<server> (<reach>)` 或带 `: <summary>`
+const MCP_SERVER_LINE = /^- (mcp__\S+) \((codemode|tool_search)\)(?:: (.*))?$/;
+const MCP_OMITTED_LINE = /^- … (\d+) more server/;
+// codemode 段末尾的命名空间列表：`Namespaces of tools scripts can call...` 之后的 `- mcp__<server>: <摘要>`
+const CODEMODE_NAMESPACES_HEAD = /^Namespaces of tools scripts can call/;
+const CODEMODE_NAMESPACE_LINE = /^- (mcp__\S+?)(?:: (.*))?$/;
+// pi 1.9.0 核心内置工具（dist/core/tools/index.js createAllToolDefinitions）
+const BUILTIN_TOOL_NAMES = new Set(['read', 'bash', 'powershell', 'edit', 'write', 'grep', 'find', 'ls']);
+// pi 1.9.0 内置扩展注册的工具：工具名 → 扩展名（dist/extensions/<name>/tool.js）
+const BUILTIN_EXTENSION_TOOLS = new Map([
+  ['codemode', 'codemode'],
+  ['tool_search', 'tool-search'],
+]);
+
+// tool 声明没有提供者字段（pi-ai toToolDeclaration 只留 name / description / parameters），只能按内置名单归类
+function toolProvider(name) {
+  if (BUILTIN_TOOL_NAMES.has(name)) return 'builtin';
+  return BUILTIN_EXTENSION_TOOLS.get(name) ?? 'extension';
+}
+
+/**
+ * 从活跃分支的系统消息还原本会话已加载的运行时资源，合并规则与 pi-ai 的 getCurrentSystemMessage 一致：
+ * sections 同名覆盖、null 删除；工具声明按 toolsRemoved / toolsAdded 增删。
+ * RPC 没有工具与 MCP 接口，这两项只能从会话记录里取：
+ * - tools：模型实际拿到的工具声明（不含 mcp__ 工具，它们归到 MCP 服务器下）
+ * - mcpServers：direct 暴露的从已声明工具名 mcp__<server>__<tool> 归组；codemode / deferred 暴露的
+ *   在 codemode 工具未激活时由 MCP 扩展写进 mcp_servers 提示段，激活后已连接的服务器改出现在
+ *   codemode 段的命名空间列表（`- mcp__<server>: 摘要`）；hidden 暴露不会出现
+ * @param {string} sessionFile
+ * @param {string | null} [leafId]
+ * @returns {{ tools: { name: string, description: string, provider: 'builtin' | 'codemode' | 'tool-search' | 'extension' }[], mcpServers: { name: string, reach: 'direct' | 'codemode' | 'tool_search', description: string | null, tools: string[] }[], mcpOmitted: number }}
+ */
+export function readRuntime(sessionFile, leafId = null) {
+  const { branch } = loadSession(sessionFile, leafId);
+  const sections = new Map();
+  const declared = new Map();
+  for (const entry of branch) {
+    const message = entry.type === 'message' ? entry.message : null;
+    if (message?.role !== 'system') continue;
+    for (const [name, value] of Object.entries(message.sections ?? {})) {
+      if (value === null) sections.delete(name);
+      else sections.set(name, String(value));
+    }
+    for (const removed of message.toolsRemoved ?? []) declared.delete(removed.name);
+    for (const added of message.toolsAdded ?? []) declared.set(added.name, added);
+  }
+
+  /** @type {Map<string, { name: string, reach: 'direct' | 'codemode' | 'tool_search', description: string | null, tools: string[] }>} */
+  const servers = new Map();
+  const tools = [];
+  for (const tool of declared.values()) {
+    const name = String(tool.name ?? '');
+    const match = MCP_TOOL_NAME.exec(name);
+    if (!match) {
+      tools.push({ name, description: String(tool.description ?? ''), provider: toolProvider(name) });
+      continue;
+    }
+    const serverName = `mcp__${match[1]}`;
+    const server = servers.get(serverName) ?? { name: serverName, reach: 'direct', description: null, tools: [] };
+    server.tools.push(match[2]);
+    servers.set(serverName, server);
+  }
+
+  let mcpOmitted = 0;
+  for (const line of (sections.get('mcp_servers') ?? '').split('\n')) {
+    const omitted = MCP_OMITTED_LINE.exec(line);
+    if (omitted) {
+      mcpOmitted = Number(omitted[1]);
+      continue;
+    }
+    const match = MCP_SERVER_LINE.exec(line);
+    if (!match) continue;
+    const existing = servers.get(match[1]);
+    servers.set(match[1], {
+      name: match[1],
+      reach: /** @type {'codemode' | 'tool_search'} */ (match[2]),
+      description: match[3] ?? null,
+      tools: existing?.tools ?? [],
+    });
+  }
+
+  // codemode 激活后，已连接的 codemode / deferred 服务器命名空间从 mcp_servers 段移到 codemode 段
+  let inCodemodeNamespaces = false;
+  for (const line of (sections.get('codemode') ?? '').split('\n')) {
+    if (!inCodemodeNamespaces) {
+      if (CODEMODE_NAMESPACES_HEAD.test(line)) inCodemodeNamespaces = true;
+      continue;
+    }
+    if (!line.startsWith('- ')) break;
+    const match = CODEMODE_NAMESPACE_LINE.exec(line);
+    if (!match) continue;
+    const existing = servers.get(match[1]);
+    servers.set(match[1], {
+      name: match[1],
+      reach: existing?.reach ?? 'codemode',
+      description: existing?.description ?? (match[2] || null),
+      tools: existing?.tools ?? [],
+    });
+  }
+
+  return { tools, mcpServers: [...servers.values()], mcpOmitted };
 }
 
 function makeIdFactory(used) {
@@ -138,22 +318,42 @@ function makeIdFactory(used) {
   };
 }
 
-// 只替换 text block，thinking 与其它块原样保留；多 text block 的消息已在 classify 阶段排除
-function replacementContent(originalContent, newText) {
-  if (typeof originalContent === 'string') return newText;
-  const out = [];
-  let placed = false;
-  for (const block of blocksOf(originalContent)) {
-    if (block?.type === TEXT) {
-      if (placed) continue;
-      out.push({ ...block, text: newText });
-      placed = true;
-      continue;
+// 按块替换 text block，其它块原样保留；结构非法直接抛错，不静默修正
+function replacementContent(originalContent, edit) {
+  const isString = typeof originalContent === 'string';
+  const blocks = blocksOf(originalContent).map((block) => (block && typeof block === 'object' ? { ...block } : block));
+  if (edit.blocks !== undefined) {
+    for (const [key, value] of Object.entries(edit.blocks)) {
+      const index = Number(key);
+      if (!Number.isInteger(index) || index < 0 || index >= blocks.length) throw new Error(`块下标越界: ${key}`);
+      if (blocks[index]?.type !== TEXT) throw new Error(`第 ${index} 个块不是文本块`);
+      blocks[index] = { ...blocks[index], text: String(value) };
     }
-    out.push(block);
+    return isString ? String(blocks[0].text) : blocks;
   }
-  if (!placed) out.unshift({ type: TEXT, text: newText });
-  return out;
+  const textIndexes = blocks.map((block, index) => (block?.type === TEXT ? index : -1)).filter((index) => index >= 0);
+  if (textIndexes.length !== 1) throw new Error('消息必须恰有一个文本块才能整条替换');
+  blocks[textIndexes[0]] = { ...blocks[textIndexes[0]], text: edit.text };
+  return isString ? String(blocks[0].text) : blocks;
+}
+
+// 载荷结构错误直接抛错；语义不允许（system / toolResult / 无文本 / 多文本块整条替换）返回跳过原因
+function editVerdict(message, edit) {
+  if (!edit || typeof edit !== 'object' || Array.isArray(edit)) throw new Error('消息编辑载荷必须是对象');
+  if (edit.remove) return null;
+  if (edit.blocks !== undefined) {
+    if (edit.blocks === null || typeof edit.blocks !== 'object' || Array.isArray(edit.blocks)) {
+      throw new Error('blocks 必须是 块下标 → 文本 的对象');
+    }
+    if (edit.text !== undefined) throw new Error('不能同时指定 text 与 blocks');
+    if (Object.keys(edit.blocks).length === 0) throw new Error('blocks 编辑为空');
+    return messageRoleReason(message.role);
+  }
+  if (typeof edit.text !== 'string') throw new Error('消息编辑需要 text 字符串或 blocks 对象');
+  const roleReason = messageRoleReason(message.role);
+  if (roleReason) return roleReason;
+  const texts = blocksOf(message.content).filter((block) => block?.type === TEXT);
+  return texts.length === 1 ? null : '该消息不可编辑';
 }
 
 function verifyCopy(filePath, sessionId) {
@@ -173,18 +373,32 @@ function verifyCopy(filePath, sessionId) {
 
 /**
  * 从原会话复制活跃分支生成新会话文件，并把编辑追加在分支末端。
+ * prune 为 true 时同时剔除被 compaction 略过的条目，并重链接剩余条目。
  * 任何一步失败都删除副本，原文件始终只读。
- * @param {{ sourcePath: string, header: any, branch: any[], edits: { sections?: Record<string, string|null>, messages?: Record<string, { text?: string, remove?: boolean }> } }} input
+ * @param {{ sourcePath: string, header: any, branch: any[], edits: { sections?: Record<string, string|null>, messages?: Record<string, { text?: string, remove?: boolean, blocks?: Record<string, string> }>, prune?: boolean } }} input
  */
 export function writeEditedCopy({ sourcePath, header, branch, edits }) {
   if (branch.length === 0) throw new Error('当前分支为空，没有可复制的上下文');
+
+  const compaction = compactionState(branch);
+  const removable = new Set();
+  if (edits?.prune && compaction) {
+    for (const entry of branch) {
+      if (!compaction.skipped.has(entry.id)) continue;
+      // 压缩前的 system 消息保留在链头：readContext 靠它们聚合系统提示分段，且 pi 本来就会略过它们
+      if (entry.type === 'message' && entry.message?.role === 'system') continue;
+      removable.add(entry.id);
+    }
+  }
+  const kept = branch.filter((entry) => !removable.has(entry.id));
+  const pruned = branch.length - kept.length;
 
   const sessionId = randomUUID();
   const now = new Date().toISOString();
   const fileName = `${now.replace(/[:.]/g, '-')}_${sessionId}.jsonl`;
   const targetPath = join(dirname(sourcePath), fileName);
 
-  const usedIds = new Set(branch.map((entry) => entry.id));
+  const usedIds = new Set(kept.map((entry) => entry.id));
   const makeId = makeIdFactory(usedIds);
   const branchIds = new Set(branch.map((entry) => entry.id));
   const byId = new Map(branch.map((entry) => [entry.id, entry]));
@@ -200,14 +414,15 @@ export function writeEditedCopy({ sourcePath, header, branch, edits }) {
     }),
   ];
 
-  // 分支第一条的 parentId 指向原文件里的节点，副本里不存在，必须断开
-  branch.forEach((entry, index) => {
-    lines.push(JSON.stringify(index === 0 ? { ...entry, parentId: null } : entry));
+  // 副本里分支首条的 parentId 必须断开；剔除条目后其余条目重指向前一条，保持单链完整
+  kept.forEach((entry, index) => {
+    lines.push(JSON.stringify({ ...entry, parentId: index === 0 ? null : kept[index - 1].id }));
   });
 
-  let parentId = branch[branch.length - 1].id;
+  let parentId = kept[kept.length - 1].id;
   const applied = [];
   const skipped = [];
+  if (pruned > 0) applied.push({ kind: 'prune', removed: pruned });
 
   const sectionEdits = Object.entries(edits?.sections ?? {});
   if (sectionEdits.length > 0) {
@@ -231,13 +446,17 @@ export function writeEditedCopy({ sourcePath, header, branch, edits }) {
       skipped.push({ entryId: targetId, reason: '不在当前分支' });
       continue;
     }
+    if (compaction && compaction.skipped.has(targetId)) {
+      skipped.push({ entryId: targetId, reason: '已被压缩摘要替代' });
+      continue;
+    }
     if (target.type !== 'message') {
       skipped.push({ entryId: targetId, reason: '不是消息条目' });
       continue;
     }
-    const { editable } = classify(target.message);
-    if (!editable && !edit?.remove) {
-      skipped.push({ entryId: targetId, reason: '该消息不可编辑' });
+    const blocked = editVerdict(target.message, edit);
+    if (blocked) {
+      skipped.push({ entryId: targetId, reason: blocked });
       continue;
     }
     const entry = {
@@ -246,7 +465,7 @@ export function writeEditedCopy({ sourcePath, header, branch, edits }) {
       parentId,
       timestamp: now,
       targetId,
-      replacement: edit?.remove ? null : { content: replacementContent(target.message.content, String(edit?.text ?? '')) },
+      replacement: edit?.remove ? null : { content: replacementContent(target.message.content, edit) },
     };
     lines.push(JSON.stringify(entry));
     parentId = entry.id;

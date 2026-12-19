@@ -1,11 +1,11 @@
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
-import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { BridgeError, ErrorCode } from './errors.js';
+import { guiDir, readGuiConfig, resolveLogFile } from './gui-config.js';
 import { resolvePi } from './resolve-pi.js';
 
 const BACKUP_KEEP = 5;
@@ -13,12 +13,13 @@ const LOCK_STALE_MS = 30_000;
 const LOCK_WAIT_MS = 5_000;
 const BACKUPABLE = new Set(['settings.json', 'mcp.json']);
 const RESOURCE_LIST_KEYS = new Set(['packages', 'extensions', 'prompts', 'themes']);
+const INTERNAL_MODULE_FILES = ['config.js', 'core/settings-schema.js', 'core/settings-defaults.js'];
 
 /** pi 包实例缓存；pi 升级后由 resolvePi 的 refresh 决定是否重新解析 */
 let piInternals = null;
 
 function guiRoot() {
-  return path.join(os.homedir(), '.pi', 'gui');
+  return guiDir();
 }
 
 function tmpDir() {
@@ -49,13 +50,16 @@ function isPlainObject(value) {
 async function loadInternals() {
   if (piInternals) return piInternals;
   const { packageRoot, version } = resolvePi();
-  const toUrl = (rel) => pathToFileURL(path.join(packageRoot, 'dist', rel)).href;
+  const toPath = (rel) => path.join(packageRoot, 'dist', rel);
+  const internalModules = INTERNAL_MODULE_FILES.map(toPath);
+  // 探测失败直接抛错：内部模块缺失时配置页无法工作，不能带着坏路径继续
+  for (const file of internalModules) fs.statSync(file);
   const [config, schema, defaults] = await Promise.all([
-    import(toUrl('config.js')),
-    import(toUrl('core/settings-schema.js')),
-    import(toUrl('core/settings-defaults.js')),
+    import(pathToFileURL(toPath('config.js')).href),
+    import(pathToFileURL(toPath('core/settings-schema.js')).href),
+    import(pathToFileURL(toPath('core/settings-defaults.js')).href),
   ]);
-  piInternals = { config, schema, defaults, packageRoot, version };
+  piInternals = { config, schema, defaults, packageRoot, version, internalModules };
   return piInternals;
 }
 
@@ -105,7 +109,9 @@ function readFileInfo(filePath) {
   const text = raw.replace(/^\uFEFF/, '');
   info.text = text;
   try {
-    info.doc = JSON.parse(text);
+    const parsed = JSON.parse(text);
+    if (!isPlainObject(parsed)) info.error = '顶层必须是 JSON 对象';
+    else info.doc = parsed;
   } catch (err) {
     info.error = `JSON 解析失败：${err.message}`;
   }
@@ -134,19 +140,89 @@ function mergePatch(target, patch) {
   return next;
 }
 
-/** 项目级标量覆盖全局，资源列表取并集，与 pi 的合并规则一致 */
-function effectiveSettings(globalDoc, projectDoc) {
-  const merged = { ...(globalDoc ?? {}) };
-  for (const [key, value] of Object.entries(projectDoc ?? {})) {
+function isToolModifier(entry) {
+  return typeof entry === 'string' && (entry.startsWith('+') || entry.startsWith('-'));
+}
+
+function markLayerSources(value, prefix, source, sources) {
+  for (const [key, item] of Object.entries(value)) {
+    const p = prefix ? `${prefix}.${key}` : key;
+    sources[p] = source;
+    if (isPlainObject(item)) markLayerSources(item, p, source, sources);
+  }
+}
+
+/** 项目级覆盖：嵌套对象递归合并，资源列表取并集，defaultTools 全为 ± 前缀时追加 */
+function mergeLayers(base, over, prefix, sources) {
+  const merged = { ...base };
+  for (const [key, value] of Object.entries(over)) {
+    const p = prefix ? `${prefix}.${key}` : key;
     const current = merged[key];
-    if (RESOURCE_LIST_KEYS.has(key) && Array.isArray(value) && Array.isArray(current)) {
+    if (RESOURCE_LIST_KEYS.has(key) && Array.isArray(current) && Array.isArray(value)) {
       const extra = value.filter((item) => !current.includes(item));
       merged[key] = [...current, ...extra];
+    } else if (
+      key === 'defaultTools' &&
+      Array.isArray(current) &&
+      Array.isArray(value) &&
+      value.every(isToolModifier)
+    ) {
+      merged[key] = [...current, ...value];
+    } else if (isPlainObject(current) && isPlainObject(value)) {
+      merged[key] = mergeLayers(current, value, p, sources);
     } else {
       merged[key] = value;
     }
+    sources[p] = 'project';
   }
   return merged;
+}
+
+/** 两层都没写的键走 pi 默认值；只标默认值里出现的叶子路径与 schema 顶层键 */
+function markDefaultSources(value, prefix, sources) {
+  for (const [key, item] of Object.entries(value)) {
+    const p = prefix ? `${prefix}.${key}` : key;
+    if (!(p in sources)) sources[p] = 'default';
+    if (isPlainObject(item)) markDefaultSources(item, p, sources);
+  }
+}
+
+/**
+ * 按 pi 的合并规则得到生效设置，并记录每个点路径的来源。
+ * @returns {{ effective: Record<string, any>, sources: Record<string, 'project' | 'global' | 'default'> }}
+ */
+function effectiveSettings(globalDoc, projectDoc, defaults, schemaProps) {
+  const base = globalDoc ?? {};
+  const over = projectDoc ?? {};
+  const sources = {};
+  markLayerSources(base, '', 'global', sources);
+  const effective = mergeLayers(base, over, '', sources);
+  markDefaultSources(defaults, '', sources);
+  for (const key of Object.keys(schemaProps)) {
+    if (!(key in sources)) sources[key] = 'default';
+  }
+  return { effective, sources };
+}
+
+/** 只下发布局无关的 schema 元数据，TypeBox 对象本身可直接 JSON 序列化 */
+function describeSchemaField(node) {
+  const out = {};
+  if (!isPlainObject(node)) return out;
+  if (typeof node.type === 'string') out.type = node.type;
+  if (Array.isArray(node.enum)) out.enum = node.enum;
+  const consts = Array.isArray(node.anyOf)
+    ? node.anyOf.filter((item) => isPlainObject(item) && 'const' in item).map((item) => item.const)
+    : [];
+  if (consts.length) out.consts = consts;
+  if (typeof node.description === 'string') out.description = node.description;
+  if ('default' in node) out.default = node.default;
+  if (isPlainObject(node.properties)) {
+    out.properties = {};
+    for (const [key, value] of Object.entries(node.properties)) {
+      out.properties[key] = describeSchemaField(value);
+    }
+  }
+  return out;
 }
 
 function publicInfo(info) {
@@ -289,7 +365,6 @@ function originalMode(filePath) {
   }
 }
 
-const RESOURCE_KINDS = ['extensions', 'skills', 'prompts'];
 
 /**
  * 扫描资源目录。settings.json 的 packages 只覆盖"声明的包"，
@@ -326,24 +401,28 @@ function scanResourceDir(dir, scope) {
   return info;
 }
 
+/** @returns {import('./contract.js').ConfigResources} */
 function scanResources(agentDir, cwd) {
-  const resources = {};
-  for (const kind of RESOURCE_KINDS) {
-    resources[kind] = {
-      global: scanResourceDir(path.join(agentDir, kind), 'global'),
-      project: cwd ? scanResourceDir(path.join(cwd, '.pi', kind), 'project') : null,
-    };
-  }
-  return resources;
+  const scan = (/** @type {string} */ kind) => ({
+    global: scanResourceDir(path.join(agentDir, kind), 'global'),
+    project: cwd ? scanResourceDir(path.join(cwd, '.pi', kind), 'project') : null,
+  });
+  return {
+    extensions: scan('extensions'),
+    skills: scan('skills'),
+    prompts: scan('prompts'),
+  };
 }
 
 /**
  * @param {{ cwd?: string | null }} [params]
+ * @returns {Promise<import('./contract.js').ConfigSnapshot>}
  */
 export async function readConfig({ cwd } = {}) {
   const pi = await loadInternals();
   const agentDir = pi.config.getAgentDir();
   const resolvedCwd = cwd ? path.resolve(cwd) : null;
+  const gui = readGuiConfig();
 
   const globalInfo = readFileInfo(pi.config.getSettingsPath());
   const projectInfo = resolvedCwd ? readFileInfo(path.join(resolvedCwd, '.pi', 'settings.json')) : null;
@@ -351,23 +430,39 @@ export async function readConfig({ cwd } = {}) {
   const globalMcp = readFileInfo(path.join(agentDir, 'mcp.json'));
   const projectMcp = resolvedCwd ? readFileInfo(path.join(resolvedCwd, '.pi', 'mcp.json')) : null;
 
+  const schemaProps = pi.schema.SettingsSchema.properties;
+  const schema = {};
+  for (const [key, node] of Object.entries(schemaProps)) schema[key] = describeSchemaField(node);
+  const defaults = pi.defaults.SETTINGS_DEFAULTS;
+  const merged = effectiveSettings(globalInfo.doc, projectInfo?.doc, defaults, schemaProps);
+
   return {
     agentDir,
     guiDir: guiRoot(),
     cwd: resolvedCwd,
     piVersion: pi.version,
+    nodeVersion: process.version,
+    internalModules: pi.internalModules,
+    logFile: resolveLogFile(),
+    guiConfig: {
+      path: gui.path,
+      exists: gui.exists,
+      error: gui.error,
+      log: gui.log,
+    },
     settings: {
       global: publicInfo(globalInfo),
       project: projectInfo ? publicInfo(projectInfo) : null,
-      effective: effectiveSettings(globalInfo.doc, projectInfo?.doc),
+      effective: merged.effective,
+      sources: merged.sources,
     },
     // mcp.json 的 headers 可能含明文令牌，只回结构与服务器名，不回原文
     mcp: {
       global: describeMcp(globalMcp),
       project: projectMcp ? describeMcp(projectMcp) : null,
     },
-    schemaKeys: Object.keys(pi.schema.SettingsSchema?.properties ?? {}),
-    defaults: pi.defaults.SETTINGS_DEFAULTS ?? {},
+    schema,
+    defaults,
     resources: scanResources(agentDir, resolvedCwd),
   };
 }
@@ -386,6 +481,7 @@ function describeMcp(info) {
 /**
  * 写入配置。base 为读取时下发的 sha256，用于乐观锁冲突检测；
  * patch 走按键合并，doc 走整对象替换。
+ * @returns {Promise<import('./contract.js').ConfigWriteResult>}
  */
 export async function writeConfig({ scope = 'global', file = 'settings', cwd, patch, doc, base }) {
   const pi = await loadInternals();
@@ -428,11 +524,15 @@ export async function writeConfig({ scope = 'global', file = 'settings', cwd, pa
 }
 
 /**
- * @param {{ target?: 'agent' | 'project', cwd?: string | null }} [params]
+ * @param {{ target?: import('./contract.js').ConfigRevealTarget, cwd?: string | null }} [params]
  */
 export async function revealConfig({ target = 'agent', cwd } = {}) {
   const pi = await loadInternals();
-  const dir = target === 'project' ? path.join(requireCwd(cwd), '.pi') : pi.config.getAgentDir();
+  let dir;
+  if (target === 'agent') dir = pi.config.getAgentDir();
+  else if (target === 'project') dir = path.join(requireCwd(cwd), '.pi');
+  else if (target === 'gui') dir = guiRoot();
+  else throw new BridgeError(ErrorCode.BAD_STATE, `不支持的打开目标：${String(target)}`);
   await fsp.mkdir(dir, { recursive: true });
   const command =
     process.platform === 'win32' ? 'explorer.exe' : process.platform === 'darwin' ? 'open' : 'xdg-open';

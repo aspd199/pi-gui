@@ -1,17 +1,17 @@
 import { useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from 'react';
 import { createRoot } from 'react-dom/client';
 import 'highlight.js/styles/github.css';
-import './styles.css';
-import { Header } from './components/Header.tsx';
-import { IconButton } from './components/IconButton.tsx';
-import { SidePanel, type SidePanelItem } from './components/SidePanel.tsx';
-import { SessionList, type Project } from './components/SessionList.tsx';
-import { SessionPanel, type ExtensionIssue } from './components/panels/SessionPanel.tsx';
-import { StartupPanel } from './components/panels/StartupPanel.tsx';
-import { ContextPanel } from './components/panels/ContextPanel.tsx';
-import { ContextEdit, PanelLeft, PanelLeftClose, Rocket, Session } from './components/icons.tsx';
-import { StatusBar } from './components/StatusBar.tsx';
-import { initialState } from './state/store.ts';
+import '../styles.css';
+import { Header } from '../components/Header.tsx';
+import { IconButton } from '../components/IconButton.tsx';
+import { SidePanel, type SidePanelItem } from '../components/SidePanel.tsx';
+import { SessionList, type Project } from '../components/SessionList.tsx';
+import { SessionPanel, type ExtensionIssue } from '../components/panels/SessionPanel.tsx';
+import { StartupPanel } from '../components/panels/StartupPanel.tsx';
+import { ContextPanel } from '../components/panels/ContextPanel.tsx';
+import { ContextEdit, PanelLeft, PanelLeftClose, Rocket, Session } from '../components/icons.tsx';
+import { StatusBar } from '../components/StatusBar.tsx';
+import { initialState } from '../state/store.ts';
 import type {
   BridgeStatus,
   ContextSnapshot,
@@ -20,7 +20,7 @@ import type {
   SessionSummary,
   StartupInfo,
   UpdateInfo,
-} from './lib/ipc.ts';
+} from '../lib/ipc.ts';
 
 const env: EnvReport = {
   platform: 'win32 x64',
@@ -92,6 +92,25 @@ const meta: MetaInfo = {
       sourceInfo: { path: 'C:\\Users\\Administrator\\.pi\\agent\\extensions\\compact.ts', source: 'user', scope: 'global', origin: 'extension' },
     },
   ],
+  runtime: {
+    tools: [
+      { name: 'read', description: 'Read the contents of a file. Supports text files and images.', provider: 'builtin' },
+      { name: 'bash', description: 'Execute a bash command in the current working directory.', provider: 'builtin' },
+      { name: 'edit', description: 'Edit a single file using exact text replacement.', provider: 'builtin' },
+      { name: 'codemode', description: 'Run JavaScript that calls other tools.', provider: 'codemode' },
+    ],
+    mcpServers: [
+      {
+        name: 'mcp__bwiki_mcp_server',
+        reach: 'codemode',
+        description: 'Tools and resources for working with BWiki wikis.',
+        tools: [],
+      },
+      { name: 'mcp__headroom', reach: 'codemode', description: null, tools: [] },
+      { name: 'mcp__docs', reach: 'direct', description: null, tools: ['search', 'read'] },
+    ],
+    mcpOmitted: 0,
+  },
   session: {
     sessionId: '9f3c1d7e-2b44-4a18-8f0c-77a1d5e6b902',
     sessionFile: 'C:\\Users\\Administrator\\.pi\\agent\\sessions\\-D-AI-Pi-pi-gui\\2026-12-05T07-42-10-331Z_9f3c1d7e.jsonl',
@@ -146,6 +165,7 @@ const context: ContextSnapshot = {
   sessionId: meta.session?.sessionId ?? '',
   cwd,
   leafId: 'd4e8a1b2',
+  compaction: null,
   system: {
     forcedContent: null,
     sections: [
@@ -177,6 +197,16 @@ const context: ContextSnapshot = {
       editable: true,
       reason: null,
       tools: [],
+      compacted: false,
+      blocks: [
+        {
+          index: 0,
+          type: 'text',
+          text: '给右侧栏加一个上下文编辑面板，我自己编辑，不要 AI 参与。',
+          editable: true,
+          reason: null,
+        },
+      ],
     },
     {
       entryId: 'b2c3d4e5',
@@ -187,6 +217,16 @@ const context: ContextSnapshot = {
       editable: true,
       reason: null,
       tools: [],
+      compacted: false,
+      blocks: [
+        {
+          index: 0,
+          type: 'text',
+          text: '方案分三层：系统提示按 section 编辑，对话按消息编辑，条目层留到后面。副本用 clone 生成，原会话不动。',
+          editable: true,
+          reason: null,
+        },
+      ],
     },
     {
       entryId: 'c3d4e5f6',
@@ -195,8 +235,25 @@ const context: ContextSnapshot = {
       timestamp: new Date(Date.now() - 5200000).toISOString(),
       text: '',
       editable: false,
-      reason: '含工具调用',
+      reason: '无文本',
       tools: ['read', 'bash'],
+      compacted: false,
+      blocks: [
+        {
+          index: 0,
+          type: 'toolCall',
+          text: 'read({"path":"bridge/context.js"})',
+          editable: false,
+          reason: '工具调用',
+        },
+        {
+          index: 1,
+          type: 'toolCall',
+          text: 'bash({"command":"pnpm typecheck"})',
+          editable: false,
+          reason: '工具调用',
+        },
+      ],
     },
     {
       entryId: 'd4e5f6a7',
@@ -207,6 +264,16 @@ const context: ContextSnapshot = {
       editable: false,
       reason: '工具结果',
       tools: ['read'],
+      compacted: false,
+      blocks: [
+        {
+          index: 0,
+          type: 'text',
+          text: 'bridge/context.js\nbridge/pi-session.js\nui/src/components/panels/ContextPanel.tsx',
+          editable: false,
+          reason: '工具结果',
+        },
+      ],
     },
   ],
 };

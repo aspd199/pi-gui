@@ -1,0 +1,186 @@
+// 桥接与 UI 共用的协议契约：只允许放纯常量与类型，不得 import node: 或任何运行时模块
+
+export const Method = Object.freeze({
+  OPEN: 'open',
+  PROMPT: 'prompt',
+  ABORT: 'abort',
+  STATE: 'state',
+  CLOSE: 'close',
+  LIST: 'list',
+  SESSIONS: 'sessions',
+  HISTORY: 'history',
+  MESSAGES: 'messages',
+  META: 'meta',
+  SET_MODEL: 'set_model',
+  SET_THINKING: 'set_thinking',
+  SET_NAME: 'set_name',
+  COMPACT: 'compact',
+  EXPORT: 'export',
+  STATS: 'stats',
+  FORK_MESSAGES: 'fork_messages',
+  FORK: 'fork',
+  CLONE: 'clone',
+  TREE: 'tree',
+  CONTEXT_READ: 'context_read',
+  CONTEXT_APPLY: 'context_apply',
+  FILES: 'files',
+  RENAME_SESSION: 'rename_session',
+  DELETE_SESSION: 'delete_session',
+  RESPOND_UI: 'respond_ui',
+  UPDATE_CHECK: 'update_check',
+  CONFIG_READ: 'config_read',
+  CONFIG_WRITE: 'config_write',
+  CONFIG_REVEAL: 'config_reveal',
+  GUI_CONFIG_WRITE: 'gui_config_write',
+});
+
+// 写类方法：桥接失联时结果未知，调用方不得自动重放
+export const MUTATING_METHODS = Object.freeze([
+  Method.PROMPT,
+  Method.COMPACT,
+  Method.EXPORT,
+  Method.FORK,
+  Method.CLONE,
+  Method.CONTEXT_APPLY,
+  Method.RENAME_SESSION,
+  Method.DELETE_SESSION,
+  Method.SET_NAME,
+  Method.RESPOND_UI,
+  Method.CONFIG_WRITE,
+  Method.GUI_CONFIG_WRITE,
+]);
+
+/**
+ * @typedef {'global' | 'project'} ConfigScope
+ */
+
+/**
+ * @typedef {Object} ConfigFileInfo
+ * @property {string} path
+ * @property {boolean} exists
+ * @property {string | null} sha256
+ * @property {number} size
+ * @property {number} mtimeMs
+ * @property {string} indentation
+ * @property {string | null} error
+ * @property {string | null} text
+ * @property {Record<string, any> | null} doc
+ */
+
+/**
+ * @typedef {Object} McpFileInfo
+ * @property {string} path
+ * @property {boolean} exists
+ * @property {string | null} sha256
+ * @property {string | null} error
+ * @property {string[]} servers
+ */
+
+/**
+ * @typedef {Object} ConfigResourceItem
+ * @property {string} name
+ * @property {'file' | 'dir'} kind
+ * @property {string} path
+ * @property {number} size
+ * @property {number} mtimeMs
+ */
+
+/**
+ * @typedef {Object} ConfigResourceDir
+ * @property {string} path
+ * @property {ConfigScope} scope
+ * @property {boolean} exists
+ * @property {string | null} error
+ * @property {ConfigResourceItem[]} items
+ */
+
+/**
+ * @typedef {'extensions' | 'skills' | 'prompts'} ConfigResourceKind
+ */
+
+/**
+ * @typedef {Record<ConfigResourceKind, { global: ConfigResourceDir, project: ConfigResourceDir | null }>} ConfigResources
+ */
+
+/**
+ * @typedef {'project' | 'global' | 'default'} ConfigSource
+ */
+
+/**
+ * @typedef {Object} ConfigSchemaField
+ * @property {string} [type]
+ * @property {Array<string | number | boolean>} [enum]
+ * @property {Array<string | number | boolean>} [consts]
+ * @property {string} [description]
+ * @property {any} [default]
+ * @property {Record<string, ConfigSchemaField>} [properties]
+ */
+
+/**
+ * @typedef {'agent' | 'project' | 'gui'} ConfigRevealTarget
+ */
+
+/**
+ * GUI 自身的配置文件（~/.pi/gui/config.json）
+ * @typedef {Object} GuiConfigInfo
+ * @property {string} path
+ * @property {boolean} exists
+ * @property {string | null} error
+ * @property {{ enabled: boolean, file: string | null }} log
+ */
+
+/**
+ * @typedef {Object} ConfigSnapshot
+ * @property {string} agentDir
+ * @property {string} guiDir
+ * @property {string | null} cwd
+ * @property {string} piVersion
+ * @property {string} nodeVersion
+ * @property {string[]} internalModules
+ * @property {string | null} logFile
+ * @property {GuiConfigInfo} guiConfig
+ * @property {{ global: ConfigFileInfo, project: ConfigFileInfo | null, effective: Record<string, any>, sources: Record<string, ConfigSource> }} settings
+ * @property {{ global: McpFileInfo, project: McpFileInfo | null }} mcp
+ * @property {Record<string, ConfigSchemaField>} schema
+ * @property {Record<string, any>} defaults
+ * @property {ConfigResources} resources
+ */
+
+/**
+ * @typedef {Object} ConfigWriteResult
+ * @property {boolean} ok
+ * @property {string} path
+ * @property {string} sha256
+ * @property {string | null} backup
+ */
+
+/**
+ * 工具提供者：builtin = pi 核心内置；codemode / tool-search = pi 内置扩展；extension = 其它扩展（会话记录不含扩展名）
+ * @typedef {'builtin' | 'codemode' | 'tool-search' | 'extension'} RuntimeToolProvider
+ */
+
+/**
+ * @typedef {Object} RuntimeTool
+ * @property {string} name
+ * @property {string} description
+ * @property {RuntimeToolProvider} provider
+ */
+
+/**
+ * @typedef {'direct' | 'codemode' | 'tool_search'} RuntimeMcpReach
+ */
+
+/**
+ * @typedef {Object} RuntimeMcpServer
+ * @property {string} name
+ * @property {RuntimeMcpReach} reach
+ * @property {string | null} description
+ * @property {string[]} tools
+ */
+
+/**
+ * @typedef {Object} RuntimeInfo
+ * @property {RuntimeTool[]} tools
+ * @property {RuntimeMcpServer[]} mcpServers
+ * @property {number} mcpOmitted
+ */

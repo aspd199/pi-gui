@@ -20,6 +20,8 @@ export function Conversation({
   const ref = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
   const anchor = useRef<number | null>(null);
+  // 重试挂起的失败尝试不渲染，由输入区上方的重试提示代替
+  const visible = messages.filter((message) => !message.retrying);
 
   useEffect(() => {
     const node = ref.current;
@@ -43,7 +45,7 @@ export function Conversation({
     onLoadOlder();
   };
 
-  if (messages.length === 0) {
+  if (visible.length === 0) {
     return (
       <div className="conversation is-empty" ref={ref}>
         <div className="empty">
@@ -75,7 +77,7 @@ export function Conversation({
           {loadingOlder ? '正在加载更早的消息…' : '加载更早的消息'}
         </button>
       )}
-      {messages.map((message) => (
+      {visible.map((message) => (
         <MessageItem key={message.id} message={message} />
       ))}
     </div>

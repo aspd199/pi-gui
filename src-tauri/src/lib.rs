@@ -4,16 +4,39 @@ use std::io::Write;
 
 use tauri::Manager;
 
-fn trace(msg: &str) {
-    if let Ok(path) = std::env::var("PI_GUI_TRACE") {
-        if let Ok(mut file) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
+// 壳层 trace：~/.pi/gui/config.json 的 log.enabled 默认 true；仅显式为 false 时停止写入 ~/.pi/gui/logs/shell.log
+fn shell_log_path() -> Option<std::path::PathBuf> {
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(std::path::PathBuf::from)?;
+    let dir = home.join(".pi").join("gui");
+    if dir.join("config.json").exists() {
+        let text = std::fs::read_to_string(dir.join("config.json")).ok()?;
+        let doc: serde_json::Value = serde_json::from_str(&text).ok()?;
+        if doc
+            .get("log")
+            .and_then(|log| log.get("enabled"))
+            .and_then(|enabled| enabled.as_bool())
+            == Some(false)
         {
-            let _ = writeln!(file, "{msg}");
-            let _ = file.flush();
+            return None;
         }
+    }
+    Some(dir.join("logs").join("shell.log"))
+}
+
+fn trace(msg: &str) {
+    let Some(path) = shell_log_path() else { return };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        let _ = writeln!(file, "{msg}");
+        let _ = file.flush();
     }
 }
 

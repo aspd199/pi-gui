@@ -1,22 +1,22 @@
 {
   "name": "@aspd199/pi-gui",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "type": "module",
   "scripts": {
     "dev": "tauri dev",
     "dev:web": "vite",
-    "build": "node tools/build.mjs --no-bundle",
-    "build:installer": "node tools/build.mjs",
+    "build": "node script/build.mjs --no-bundle",
+    "build:installer": "node script/build.mjs",
     "build:web": "vite build",
     "typecheck": "tsc --noEmit",
     "typecheck:bridge": "tsc -p tsconfig.bridge.json",
-    "test": "node --experimental-strip-types probe/m4-store.test.ts",
-    "version:sync": "node tools/sync-version.mjs",
+    "test": "node --experimental-strip-types script/m4-store.test.ts",
+    "test:arch": "node --test script/architecture.test.mjs",
+    "version:sync": "node script/sync-version.mjs",
     "shell:dev": "cargo run --manifest-path src-tauri/Cargo.toml",
     "shell:build": "cargo build --manifest-path src-tauri/Cargo.toml",
-    "shell:smoke": "cargo build --manifest-path src-tauri/Cargo.toml && node tools/run-shell-smoke.mjs",
-    "smoke:m1": "node probe/m1-smoke.mjs",
-    "icon": "node tools/make-icon.mjs"
+    "shell:smoke": "cargo build --manifest-path src-tauri/Cargo.toml && node script/run-shell-smoke.mjs",
+    "icon": "node script/make-icon.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.13.0",

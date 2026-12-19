@@ -1,6 +1,6 @@
 import { BridgeError, ErrorCode, normalizeError, withTimeout } from './errors.js';
 import { loadSdk, resolvePi } from './resolve-pi.js';
-import { readContext, writeEditedCopy } from './context.js';
+import { readContext, writeEditedCopy, readRuntime } from './context.js';
 
 export const SessionState = Object.freeze({
   IDLE: 'idle',
@@ -39,6 +39,23 @@ export function mapEvent(raw) {
         kind: 'settled',
         aborted: Boolean(raw.aborted),
         raw: { type: raw.type, aborted: Boolean(raw.aborted) },
+      };
+    case 'auto_retry_start':
+      return {
+        kind: 'retry_start',
+        attempt: raw.attempt,
+        maxAttempts: raw.maxAttempts,
+        delayMs: raw.delayMs,
+        errorMessage: String(raw.errorMessage ?? ''),
+        raw: { type: raw.type },
+      };
+    case 'auto_retry_end':
+      return {
+        kind: 'retry_end',
+        success: Boolean(raw.success),
+        attempt: raw.attempt,
+        finalError: raw.finalError == null ? null : String(raw.finalError),
+        raw: { type: raw.type },
       };
     case 'message_start':
       return { kind: 'message_start', role: raw.message?.role, raw };
@@ -448,6 +465,10 @@ export class PiSession {
             }
           : null,
       })),
+      // 工具与 MCP 没有 RPC 接口，从会话记录的系统消息还原；会话未落盘时没有可还原的内容
+      runtime: (state?.sessionFile ?? this.#sessionFile)
+        ? readRuntime(state?.sessionFile ?? this.#sessionFile)
+        : null,
       session: {
         sessionId: state?.sessionId ?? null,
         sessionFile: state?.sessionFile ?? null,

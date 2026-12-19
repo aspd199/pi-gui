@@ -1,13 +1,20 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { Method, isOutcomeUnknown } from '../../lib/ipc.ts';
 import type {
   BridgeClient,
+  BridgeStatus,
+  ConfigRevealTarget,
   ConfigScope,
   ConfigSnapshot,
   ConfigWriteResult,
+  EnvReport,
   ModelInfo,
+  UpdateInfo,
 } from '../../lib/ipc.ts';
+import type { ExtensionIssue } from '../panels/SessionPanel.tsx';
 import { useFocusTrap } from '../../lib/use-focus-trap.ts';
+import { DiagnosticsSection } from './DiagnosticsSection.tsx';
 import {
   AdvancedSection,
   ContextSection,
@@ -16,31 +23,31 @@ import {
   ResourceSection,
   type SectionProps,
 } from './sections.tsx';
-
-const SECTIONS = [
-  { key: 'model', label: '模型与工具' },
-  { key: 'context', label: '上下文' },
-  { key: 'network', label: '连接与安全' },
-  { key: 'resource', label: '扩展与技能' },
-  { key: 'advanced', label: '其它设置' },
-] as const;
-
-type SectionKey = (typeof SECTIONS)[number]['key'];
+import { NAV_SECTIONS, type SectionKey } from './fields.ts';
 
 function describeError(err: unknown): string {
-  const text = err instanceof Error ? err.message : String(err);
-  return text.replace(/^[A-Z_]+:\s*/, '') || text;
+  return err instanceof Error ? err.message : String(err);
 }
 
 export function SettingsDialog({
   client,
   cwd,
   models,
+  bridge,
+  env,
+  guiVersion,
+  update,
+  issues,
   onClose,
 }: {
   client: BridgeClient;
   cwd: string | null;
   models: ModelInfo[];
+  bridge: BridgeStatus | null;
+  env: EnvReport | null;
+  guiVersion: string | null;
+  update: UpdateInfo | null;
+  issues: ExtensionIssue[];
   onClose: () => void;
 }) {
   const panelRef = useFocusTrap<HTMLDivElement>();
@@ -56,7 +63,7 @@ export function SettingsDialog({
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const next = await client.request<ConfigSnapshot>('config_read', { cwd });
+      const next = await client.request<ConfigSnapshot>(Method.CONFIG_READ, { cwd });
       setSnapshot(next);
       setError(null);
     } catch (err) {
@@ -97,20 +104,22 @@ export function SettingsDialog({
       const base = scope === 'project' ? snapshot.settings.project?.sha256 ?? null : snapshot.settings.global.sha256;
       setSaving(label);
       try {
-        await client.request<ConfigWriteResult>('config_write', {
+        await client.request<ConfigWriteResult>(Method.CONFIG_WRITE, {
           scope,
           file: 'settings',
           cwd,
           patch,
           base,
         });
-        const next = await client.request<ConfigSnapshot>('config_read', { cwd });
+        const next = await client.request<ConfigSnapshot>(Method.CONFIG_READ, { cwd });
         setSnapshot(next);
         setError(null);
         flash(`${label}已保存`);
       } catch (err) {
-        setError(describeError(err));
         await load();
+        setError(
+          isOutcomeUnknown(err) ? '写入结果未知，已重新读取配置确认' : describeError(err),
+        );
       } finally {
         setSaving(null);
       }
@@ -124,20 +133,22 @@ export function SettingsDialog({
       const base = scope === 'project' ? snapshot.settings.project?.sha256 ?? null : snapshot.settings.global.sha256;
       setSaving('文本');
       try {
-        await client.request<ConfigWriteResult>('config_write', {
+        await client.request<ConfigWriteResult>(Method.CONFIG_WRITE, {
           scope,
           file: 'settings',
           cwd,
           doc,
           base,
         });
-        const next = await client.request<ConfigSnapshot>('config_read', { cwd });
+        const next = await client.request<ConfigSnapshot>(Method.CONFIG_READ, { cwd });
         setSnapshot(next);
         setError(null);
         flash('文件已写入');
       } catch (err) {
-        setError(describeError(err));
         await load();
+        setError(
+          isOutcomeUnknown(err) ? '写入结果未知，已重新读取配置确认' : describeError(err),
+        );
       } finally {
         setSaving(null);
       }
@@ -146,9 +157,9 @@ export function SettingsDialog({
   );
 
   const reveal = useCallback(
-    async (target: 'agent' | 'project') => {
+    async (target: ConfigRevealTarget) => {
       try {
-        await client.request('config_reveal', { target, cwd });
+        await client.request(Method.CONFIG_REVEAL, { target, cwd });
       } catch (err) {
         setError(describeError(err));
       }
@@ -156,28 +167,54 @@ export function SettingsDialog({
     [client, cwd],
   );
 
-  const values = snapshot?.settings.effective ?? {};
-  // 文本区改的是"当前作用域的整个文件"，不能拿合并后的值去覆盖单个文件
-  const fileDoc =
-    scope === 'project'
-      ? snapshot?.settings.project?.doc ?? null
-      : snapshot?.settings.global.doc ?? null;
-  const shared: SectionProps | null = snapshot
-    ? {
-        scope,
-        values,
-        defaults: snapshot.defaults ?? {},
-        fileDoc,
-        agentDir: snapshot.agentDir,
-        resources: snapshot.resources,
-        providers: Array.from(new Set(models.map((item) => item.provider))),
-        models,
-        saving,
-        onSave: (patch, label) => void write(patch, label),
-        onSaveDoc: (doc) => void saveDoc(doc),
-        onReveal: (target) => void reveal(target),
+  const toggleLog = useCallback(
+    async (enabled: boolean) => {
+      setSaving('日志');
+      try {
+        await client.request(Method.GUI_CONFIG_WRITE, { patch: { log: { enabled } } });
+        const next = await client.request<ConfigSnapshot>(Method.CONFIG_READ, { cwd });
+        setSnapshot(next);
+        setError(null);
+        flash(enabled ? '日志已启用' : '日志已停用');
+      } catch (err) {
+        await load();
+        setError(isOutcomeUnknown(err) ? '写入结果未知，已重新读取配置确认' : describeError(err));
+      } finally {
+        setSaving(null);
       }
+    },
+    [client, cwd, load],
+  );
+
+  const scopedFile = snapshot
+    ? scope === 'project'
+      ? snapshot.settings.project
+      : snapshot.settings.global
     : null;
+  const fileError = scopedFile?.error ?? null;
+  const scopeMissing = snapshot !== null && scope === 'project' && scopedFile === null;
+  // 解析失败时 doc 为 null，此时不渲染表单，只显示 fileError
+  const values = scopedFile?.doc ?? {};
+  const shared: SectionProps | null =
+    snapshot && !fileError && !scopeMissing
+      ? {
+          scope,
+          values,
+          effective: snapshot.settings.effective,
+          sources: snapshot.settings.sources,
+          defaults: snapshot.defaults,
+          schema: snapshot.schema,
+          fileExists: scopedFile?.exists ?? false,
+          agentDir: snapshot.agentDir,
+          resources: snapshot.resources,
+          providers: Array.from(new Set(models.map((item) => item.provider))),
+          models,
+          saving,
+          onSave: (patch, label) => void write(patch, label),
+          onSaveDoc: (doc) => void saveDoc(doc),
+          onReveal: (target) => void reveal(target),
+        }
+      : null;
 
   return createPortal(
     <div className="settings-backdrop" onClick={onClose}>
@@ -216,7 +253,7 @@ export function SettingsDialog({
 
         <div className="settings-body">
           <nav className="settings-nav" aria-label="设置分类">
-            {SECTIONS.map((item) => (
+            {NAV_SECTIONS.map((item) => (
               <button
                 key={item.key}
                 type="button"
@@ -237,7 +274,33 @@ export function SettingsDialog({
                 </button>
               </div>
             )}
-            {loading && !shared ? (
+            {fileError && (
+              <div className="settings-banner is-error">
+                <span>配置文件无法读取：{fileError}</span>
+                <button type="button" className="btn" onClick={() => void load()}>
+                  重新加载
+                </button>
+              </div>
+            )}
+            {section === 'diagnostics' ? (
+              snapshot ? (
+                <DiagnosticsSection
+                  snapshot={snapshot}
+                  bridge={bridge}
+                  env={env}
+                  guiVersion={guiVersion}
+                  update={update}
+                  issues={issues}
+                  logBusy={saving === '日志'}
+                  onReveal={(target) => void reveal(target)}
+                  onToggleLog={(enabled) => void toggleLog(enabled)}
+                />
+              ) : (
+                <div className="settings-empty">
+                  {loading ? '读取配置中…' : '无法读取诊断信息'}
+                </div>
+              )
+            ) : loading && !shared && !fileError ? (
               <div className="settings-empty">读取配置中…</div>
             ) : shared ? (
               <>
@@ -247,6 +310,10 @@ export function SettingsDialog({
                 {section === 'resource' && <ResourceSection {...shared} />}
                 {section === 'advanced' && <AdvancedSection {...shared} />}
               </>
+            ) : fileError ? (
+              <div className="settings-empty">请先修复上方的配置文件错误</div>
+            ) : scopeMissing ? (
+              <div className="settings-empty">项目级配置不可用</div>
             ) : (
               <div className="settings-empty">无法读取配置</div>
             )}

@@ -4,39 +4,8 @@ import { listSessions, renameSession, deleteSession, assertExportPath } from './
 import { readHistoryPage } from './session-history.js';
 import { checkForUpdate } from './update-check.js';
 import { readConfig, writeConfig, revealConfig } from './config.js';
-
-export const Method = Object.freeze({
-  OPEN: 'open',
-  PROMPT: 'prompt',
-  ABORT: 'abort',
-  STATE: 'state',
-  CLOSE: 'close',
-  LIST: 'list',
-  SESSIONS: 'sessions',
-  HISTORY: 'history',
-  MESSAGES: 'messages',
-  META: 'meta',
-  SET_MODEL: 'set_model',
-  SET_THINKING: 'set_thinking',
-  SET_NAME: 'set_name',
-  COMPACT: 'compact',
-  EXPORT: 'export',
-  STATS: 'stats',
-  FORK_MESSAGES: 'fork_messages',
-  FORK: 'fork',
-  CLONE: 'clone',
-  TREE: 'tree',
-  CONTEXT_READ: 'context_read',
-  CONTEXT_APPLY: 'context_apply',
-  FILES: 'files',
-  RENAME_SESSION: 'rename_session',
-  DELETE_SESSION: 'delete_session',
-  RESPOND_UI: 'respond_ui',
-  UPDATE_CHECK: 'update_check',
-  CONFIG_READ: 'config_read',
-  CONFIG_WRITE: 'config_write',
-  CONFIG_REVEAL: 'config_reveal',
-});
+import { writeGuiConfig } from './gui-config.js';
+import { Method } from './contract.js';
 
 export function response(id, result) {
   return { type: 'response', id, ok: true, result };
@@ -57,9 +26,9 @@ export function event(sessionKey, payload) {
 
 /**
  * @param {any} manager
- * @param {{ onEvent?: (env: any) => void, piVersion?: string }} [options]
+ * @param {{ onEvent?: (env: any) => void, piVersion?: string, onGuiConfigChanged?: () => void }} [options]
  */
-export function createDispatcher(manager, { onEvent, piVersion } = {}) {
+export function createDispatcher(manager, { onEvent, piVersion, onGuiConfigChanged } = {}) {
   return async function dispatch(request) {
     const { id, method, params = {} } = /** @type {any} */ (request ?? {});
     switch (method) {
@@ -236,6 +205,11 @@ export function createDispatcher(manager, { onEvent, piVersion } = {}) {
         );
       case Method.CONFIG_REVEAL:
         return response(id, await revealConfig({ target: params.target, cwd: params.cwd }));
+      case Method.GUI_CONFIG_WRITE: {
+        const result = await writeGuiConfig(params.patch);
+        onGuiConfigChanged?.();
+        return response(id, result);
+      }
       case Method.UPDATE_CHECK:
         return response(id, await checkForUpdate({ current: piVersion, force: Boolean(params.force) }));
       default:

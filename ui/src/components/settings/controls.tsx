@@ -1,23 +1,47 @@
 import { useState, type ReactNode } from 'react';
+import type { ConfigSource } from '../../lib/ipc.ts';
+
+const SOURCE_LABELS: Record<ConfigSource, string> = {
+  project: '项目级',
+  global: '用户级',
+  default: '默认',
+};
 
 export function FieldRow({
   label,
   hint,
   disabled,
   marked,
+  source,
+  effectiveText,
+  overrideNote,
   children,
 }: {
   label: string;
   hint?: string;
   disabled?: boolean;
   marked?: string;
+  source?: ConfigSource;
+  effectiveText?: string;
+  overrideNote?: boolean;
   children: ReactNode;
 }) {
   return (
     <div className={`setting-row${disabled ? ' is-disabled' : ''}`}>
       <div className="setting-label">
-        <span className="setting-name">{label}</span>
+        <span className="setting-name-line">
+          <span className="setting-name">{label}</span>
+          {source && (
+            <span className={`setting-source is-${source}`} title="生效值来源">
+              {SOURCE_LABELS[source]}
+            </span>
+          )}
+        </span>
         {hint && <span className="setting-hint">{hint}</span>}
+        {effectiveText && <span className="setting-effective">{effectiveText}</span>}
+        {overrideNote && (
+          <span className="setting-override">当前由项目级覆盖，修改用户级不会生效</span>
+        )}
       </div>
       <div className="setting-control">
         {marked && <span className="setting-mark">{marked}</span>}
@@ -160,40 +184,54 @@ export function NumberInput({
   disabled?: boolean;
 }) {
   const [draft, setDraft] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
 
   const commit = () => {
     if (draft === null) return;
     const raw = draft.trim();
-    setDraft(null);
     if (raw === '') {
+      setError(null);
+      setDraft(null);
       if (value !== null) onChange(null);
       return;
     }
     const parsed = Number(raw);
-    if (!Number.isFinite(parsed)) return;
+    if (!Number.isFinite(parsed)) {
+      setError('请输入有效数字');
+      return;
+    }
+    setError(null);
+    setDraft(null);
     if (parsed !== value) onChange(parsed);
   };
 
   return (
-    <input
-      type="number"
-      className="setting-input is-number"
-      value={draft ?? (value ?? '')}
-      placeholder={placeholder}
-      disabled={disabled}
-      onChange={(event) => setDraft(event.target.value)}
-      onBlur={commit}
-      onKeyDown={(event) => {
-        if (event.key === 'Enter') {
-          event.preventDefault();
-          commit();
-        }
-        if (event.key === 'Escape' && draft !== null) {
-          event.preventDefault();
-          setDraft(null);
-        }
-      }}
-    />
+    <span className="setting-number">
+      <input
+        type="number"
+        className="setting-input is-number"
+        value={draft ?? (value ?? '')}
+        placeholder={placeholder}
+        disabled={disabled}
+        aria-invalid={error !== null}
+        onChange={(event) => {
+          setDraft(event.target.value);
+          setError(null);
+        }}
+        onBlur={commit}
+        onKeyDown={(event) => {
+          if (event.key === 'Enter') {
+            event.preventDefault();
+            commit();
+          }
+          if (event.key === 'Escape') {
+            setDraft(null);
+            setError(null);
+          }
+        }}
+      />
+      {error && <span className="setting-error setting-input-error">{error}</span>}
+    </span>
   );
 }
 

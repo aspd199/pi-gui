@@ -1,18 +1,21 @@
 // 无窗口冒烟：启动壳层 → Rust 驱动桥接 → open/prompt/settled/state/close + 会话索引 → 断言 JSON
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 
 const root = path.resolve(import.meta.dirname, '..');
 const bin = path.join(root, 'src-tauri', 'target', 'debug', process.platform === 'win32' ? 'pi-gui.exe' : 'pi-gui');
-const out = path.join(root, 'probe', 'm4-smoke.json');
-const sessionDir = path.join(root, '.tmp', 'sessions');
+const workDir = path.join(os.tmpdir(), '_pi-gui');
+const out = path.join(workDir, 'm4-smoke.json');
+const sessionDir = path.join(workDir, 'sessions');
 
 if (!fs.existsSync(bin)) {
   console.error('找不到壳层产物: ' + bin + '\n先执行 pnpm build:web && cargo build --manifest-path src-tauri/Cargo.toml');
   process.exit(2);
 }
 
+fs.mkdirSync(workDir, { recursive: true });
 fs.rmSync(out, { force: true });
 fs.rmSync(sessionDir, { recursive: true, force: true });
 fs.mkdirSync(sessionDir, { recursive: true });

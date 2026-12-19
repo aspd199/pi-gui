@@ -27,9 +27,18 @@ export interface ChatMessage {
   // pi 的 assistant 消息带 stopReason，error 时正文为空、原因只在 errorMessage 里
   stopReason?: string;
   errorMessage?: string;
+  // 自动重试挂起的失败尝试：重试期间不显示，成功后被回复取代，最终失败时恢复显示
+  retrying?: boolean;
   usage?: { input: number; output: number; totalTokens: number };
   timestamp?: number;
   durationMs?: number;
+}
+
+export interface RetryState {
+  attempt: number;
+  maxAttempts: number;
+  delayMs: number;
+  errorMessage: string;
 }
 
 export interface AppState {
@@ -39,6 +48,7 @@ export interface AppState {
   widgets: Record<string, string[]>;
   error: string | null;
   runStartedAt: number | null;
+  retry: RetryState | null;
   pendingUi: UiRequest[];
   notice: { seq: number; text: string; level: string } | null;
 }
@@ -61,6 +71,7 @@ export const initialState: AppState = {
   widgets: {},
   error: null,
   runStartedAt: null,
+  retry: null,
   pendingUi: [],
   notice: null,
 };
@@ -225,6 +236,11 @@ function upsertTool(
   return { ...message, blocks };
 }
 
+function releaseRetrying(messages: ChatMessage[]): ChatMessage[] {
+  if (!messages.some((m) => m.retrying)) return messages;
+  return messages.map((m) => (m.retrying ? { ...m, retrying: false } : m));
+}
+
 export type AppAction =
   | { type: 'reset' }
   | { type: 'hydrate'; messages: unknown[] }
@@ -252,10 +268,10 @@ export function reducer(state: AppState, action: AppAction): AppState {
     case 'interrupt_run': {
       // 用户点停止，或下游（桥接 / pi）已换人：本地必须收尾，否则停止按钮变成点了只报错的僵尸
       if (!state.streaming) return state;
-      const messages = state.messages.map((m) =>
-        m.streaming ? { ...m, streaming: false, interrupted: true } : m,
+      const messages = releaseRetrying(
+        state.messages.map((m) => (m.streaming ? { ...m, streaming: false, interrupted: true } : m)),
       );
-      return { ...state, messages, streaming: false, runStartedAt: null };
+      return { ...state, messages, streaming: false, runStartedAt: null, retry: null };
     }
     case 'event':
       return applyEvent(state, action.event);
@@ -312,6 +328,38 @@ export function applyEvent(state: AppState, event: any): AppState {
       return { ...state, messages, streaming: false, runStartedAt: null };
     }
 
+    case 'retry_start': {
+      // 挂起上一次失败：只保留最新一条，避免每次重试都在会话里堆一条空消息
+      const messages = state.messages.filter((m) => !m.retrying);
+      const lastIndex = messages.length - 1;
+      const last = messages[lastIndex];
+      const pending =
+        last && last.role === 'assistant' && !last.streaming && last.stopReason === 'error'
+          ? [...messages.slice(0, lastIndex), { ...last, retrying: true }]
+          : messages;
+      return {
+        ...state,
+        messages: pending,
+        retry: {
+          attempt: Number(event.attempt ?? 0),
+          maxAttempts: Number(event.maxAttempts ?? 0),
+          delayMs: Number(event.delayMs ?? 0),
+          errorMessage: String(event.errorMessage ?? ''),
+        },
+      };
+    }
+
+    case 'retry_end': {
+      // 成功由新回复取代挂起的失败；最终失败保留最新失败消息，若它就是挂起的那条则恢复显示
+      const lastIndex = state.messages.length - 1;
+      const messages: ChatMessage[] = [];
+      state.messages.forEach((m, index) => {
+        if (!m.retrying) messages.push(m);
+        else if (!event.success && index === lastIndex) messages.push({ ...m, retrying: false });
+      });
+      return { ...state, messages, retry: null };
+    }
+
     case 'message_end': {
       const raw = event.message ?? event.raw?.message;
       if (!raw) return state;
@@ -331,15 +379,24 @@ export function applyEvent(state: AppState, event: any): AppState {
           const live = last.blocks.find((b) => b.kind === 'tool' && b.callId === block.callId);
           return live && live.kind === 'tool' && live.output ? { ...block, ...live, status: live.status } : block;
         });
+        // 早一轮助手消息的工具块不在本轮规范消息里，按发生顺序补回，否则最终 message_end 会把它们抹掉
+        const canonicalCallIds = new Set(
+          message.blocks.filter((block) => block.kind === 'tool').map((block) => block.callId),
+        );
+        const carried = last.blocks.filter(
+          (block) => block.kind === 'tool' && !canonicalCallIds.has(block.callId),
+        );
         // 沿用 live 的 id 并保留 streaming：换 id 会让整块重挂载，光标也会闪一下断掉
-        head.push({ ...message, id: last.id, streaming: state.streaming, blocks: merged });
+        head.push({ ...message, id: last.id, streaming: state.streaming, blocks: [...carried, ...merged] });
         return { ...state, messages: withDurations(head) };
       }
       return { ...state, messages: withDurations([...state.messages, message]) };
     }
 
     case 'settled': {
-      let messages = state.messages.map((m) => (m.streaming ? { ...m, streaming: false } : m));
+      let messages = releaseRetrying(
+        state.messages.map((m) => (m.streaming ? { ...m, streaming: false } : m)),
+      );
       if (event.aborted) {
         // 用户中断与正常结束在事件里只差这一个字段，不打标记就完全看不出来
         for (let i = messages.length - 1; i >= 0; i -= 1) {
@@ -354,18 +411,19 @@ export function applyEvent(state: AppState, event: any): AppState {
         (m) => !(m.role === 'assistant' && m.blocks.length === 0 && !m.errorMessage),
       );
       // 注意：不在这里清 pendingUi，扩展命令的对话框可能跨过 settled 仍在等待回答
-      return { ...state, messages, streaming: false, runStartedAt: null };
+      return { ...state, messages, streaming: false, runStartedAt: null, retry: null };
     }
 
     case 'crashed': {
-      const messages = state.messages.map((m) =>
-        m.streaming ? { ...m, streaming: false, interrupted: true } : m,
+      const messages = releaseRetrying(
+        state.messages.map((m) => (m.streaming ? { ...m, streaming: false, interrupted: true } : m)),
       );
       return {
         ...state,
         messages,
         streaming: false,
         runStartedAt: null,
+        retry: null,
         pendingUi: [],
         error: String(event.reason ?? 'pi 进程已退出'),
       };

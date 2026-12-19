@@ -1,20 +1,29 @@
 import { useState } from 'react';
-import type { ConfigResourceDir, ConfigResources, ConfigScope } from '../../lib/ipc.ts';
+import type {
+  ConfigResourceDir,
+  ConfigResources,
+  ConfigRevealTarget,
+  ConfigSchemaField,
+  ConfigScope,
+  ConfigSource,
+} from '../../lib/ipc.ts';
 import { FieldRow, NumberInput, Section, Select, TextInput, Toggle, ToolTags } from './controls.tsx';
-
-const THINKING_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
-
-const TRUST_OPTIONS = [
-  { value: 'ask', label: 'ask（每次询问）' },
-  { value: 'always', label: 'always（一律信任）' },
-  { value: 'never', label: 'never（一律不信任）' },
-];
+import {
+  FIELDS,
+  SECTION_FIELDS,
+  isGlobalOnly,
+  type FieldMeta,
+  type FieldPath,
+} from './fields.ts';
 
 export interface SectionProps {
   scope: ConfigScope;
   values: Record<string, any>;
+  effective: Record<string, any>;
+  sources: Record<string, ConfigSource>;
   defaults: Record<string, any>;
-  fileDoc: Record<string, any> | null;
+  schema: Record<string, ConfigSchemaField>;
+  fileExists: boolean;
   agentDir: string;
   resources: ConfigResources;
   providers: string[];
@@ -22,183 +31,305 @@ export interface SectionProps {
   saving: string | null;
   onSave: (patch: Record<string, unknown>, label: string) => void;
   onSaveDoc: (doc: Record<string, unknown>) => void;
-  onReveal: (target: 'agent' | 'project') => void;
+  onReveal: (target: ConfigRevealTarget) => void;
 }
 
-function locked(scope: ConfigScope, globalOnly?: boolean): boolean {
-  return Boolean(globalOnly) && scope === 'project';
+function isPlainObject(value: unknown): value is Record<string, any> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function valueAt(doc: Record<string, any>, path: string): any {
+  let current: any = doc;
+  for (const key of path.split('.')) {
+    if (!isPlainObject(current)) return undefined;
+    current = current[key];
+  }
+  return current;
+}
+
+function formatValue(value: unknown): string {
+  if (value === undefined) return '未设置';
+  if (typeof value === 'string') return value === '' ? '空字符串' : value;
+  if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+  return JSON.stringify(value);
+}
+
+function defaultText(defaults: Record<string, any>, path: string): string {
+  const value = valueAt(defaults, path);
+  return value === undefined ? '默认 未设置' : `默认 ${formatValue(value)}`;
+}
+
+function buildPatch(path: string, value: unknown): Record<string, unknown> {
+  const keys = path.split('.');
+  const patch: Record<string, unknown> = {};
+  let cursor = patch;
+  keys.forEach((key, index) => {
+    if (index === keys.length - 1) {
+      cursor[key] = value;
+    } else {
+      const next: Record<string, unknown> = {};
+      cursor[key] = next;
+      cursor = next;
+    }
+  });
+  return patch;
+}
+
+function rowMeta(ctx: SectionProps, path: string) {
+  const source = ctx.sources[path] ?? 'default';
+  const configured = valueAt(ctx.values, path);
+  const effectiveValue = valueAt(ctx.effective, path);
+  const same = JSON.stringify(configured) === JSON.stringify(effectiveValue);
+  return {
+    source,
+    effectiveText: same ? undefined : `生效值：${formatValue(effectiveValue)}`,
+    overrideNote: ctx.scope === 'global' && source === 'project',
+  };
+}
+
+function InvalidValue({ expected, value }: { expected: string; value: unknown }) {
+  return (
+    <span className="setting-error">
+      值类型异常（期望 {expected}）：{JSON.stringify(value)}
+    </span>
+  );
+}
+
+function FieldControl({
+  path,
+  meta,
+  ctx,
+  configured,
+  locked,
+}: {
+  path: FieldPath;
+  meta: FieldMeta;
+  ctx: SectionProps;
+  configured: any;
+  locked: boolean;
+}) {
+  const disabled = ctx.saving !== null || locked;
+  const save = (value: unknown) => ctx.onSave(buildPatch(path, value), meta.label);
+
+  switch (meta.control) {
+    case 'provider': {
+      if (configured !== undefined && typeof configured !== 'string') {
+        return <InvalidValue expected="字符串" value={configured} />;
+      }
+      const options = [...ctx.providers];
+      const effectiveProvider = valueAt(ctx.effective, 'defaultProvider');
+      for (const candidate of [effectiveProvider, configured]) {
+        if (typeof candidate === 'string' && !options.includes(candidate)) options.push(candidate);
+      }
+      const change = (next: string) => {
+        const stillValid = ctx.models.some(
+          (item) => item.provider === next && item.id === valueAt(ctx.values, 'defaultModel'),
+        );
+        ctx.onSave(
+          stillValid ? { defaultProvider: next } : { defaultProvider: next, defaultModel: null },
+          meta.label,
+        );
+      };
+      return (
+        <Select
+          value={configured ?? null}
+          disabled={disabled}
+          options={options.map((item) => ({ value: item, label: item }))}
+          onChange={change}
+        />
+      );
+    }
+    case 'model': {
+      if (configured !== undefined && typeof configured !== 'string') {
+        return <InvalidValue expected="字符串" value={configured} />;
+      }
+      const provider = valueAt(ctx.values, 'defaultProvider');
+      const activeProvider = typeof provider === 'string' ? provider : null;
+      const options = ctx.models
+        .filter((item) => !activeProvider || item.provider === activeProvider)
+        .map((item) => ({ value: item.id, label: item.id }));
+      if (options.length) {
+        return (
+          <Select
+            value={configured ?? null}
+            disabled={disabled}
+            options={options}
+            onChange={(next) => save(next)}
+          />
+        );
+      }
+      return (
+        <TextInput
+          value={configured ?? null}
+          placeholder={meta.placeholder}
+          disabled={disabled}
+          onChange={(next) => save(next)}
+        />
+      );
+    }
+    case 'select': {
+      if (configured !== undefined && typeof configured !== 'string') {
+        return <InvalidValue expected="字符串" value={configured} />;
+      }
+      const fieldSchema = ctx.schema[path];
+      const candidates = fieldSchema?.enum ?? fieldSchema?.consts;
+      if (!Array.isArray(candidates) || candidates.length === 0) {
+        return <span className="setting-error">schema 未提供 {path} 的候选值</span>;
+      }
+      const options = candidates.map((item) => {
+        const value = String(item);
+        const meaning = meta.enumLabels?.[value];
+        return { value, label: meaning ? `${value}（${meaning}）` : value };
+      });
+      return (
+        <Select
+          value={configured ?? null}
+          disabled={disabled}
+          options={options}
+          onChange={(next) => save(next)}
+        />
+      );
+    }
+    case 'tools': {
+      if (configured !== undefined && !Array.isArray(configured)) {
+        return <InvalidValue expected="字符串数组" value={configured} />;
+      }
+      const tools: unknown[] = Array.isArray(configured) ? configured : [];
+      const bad = tools.find((item) => typeof item !== 'string');
+      if (bad !== undefined) return <InvalidValue expected="字符串数组" value={configured} />;
+      return (
+        <ToolTags
+          value={tools as string[]}
+          disabled={disabled}
+          onChange={(next) => save(next.length ? next : null)}
+        />
+      );
+    }
+    case 'toggle': {
+      if (configured !== undefined && typeof configured !== 'boolean') {
+        return <InvalidValue expected="布尔值" value={configured} />;
+      }
+      const fallback = valueAt(ctx.defaults, path);
+      if (typeof fallback !== 'boolean') {
+        return <span className="setting-error">默认值缺失，无法确定未设置时的状态</span>;
+      }
+      return <Toggle value={configured ?? fallback} disabled={disabled} onChange={(next) => save(next)} />;
+    }
+    case 'number': {
+      if (configured !== undefined && typeof configured !== 'number') {
+        return <InvalidValue expected="数字" value={configured} />;
+      }
+      const fallback = valueAt(ctx.defaults, path);
+      return (
+        <NumberInput
+          value={configured ?? null}
+          placeholder={typeof fallback === 'number' ? String(fallback) : '默认'}
+          disabled={disabled}
+          onChange={(next) => save(next)}
+        />
+      );
+    }
+    case 'text': {
+      if (configured !== undefined && typeof configured !== 'string') {
+        return <InvalidValue expected="字符串" value={configured} />;
+      }
+      return (
+        <TextInput
+          value={configured ?? null}
+          placeholder={meta.placeholder}
+          disabled={disabled}
+          onChange={(next) => save(next)}
+        />
+      );
+    }
+    case 'timeout': {
+      if (
+        configured !== undefined &&
+        configured !== 'disabled' &&
+        typeof configured !== 'number'
+      ) {
+        return <InvalidValue expected={'数字或 "disabled"'} value={configured} />;
+      }
+      const idleDisabled = configured === 'disabled';
+      return (
+        <div className="setting-inline">
+          <Toggle
+            value={idleDisabled}
+            disabled={disabled}
+            onChange={(next) => save(next ? 'disabled' : null)}
+          />
+          <NumberInput
+            value={typeof configured === 'number' ? configured : null}
+            placeholder="默认"
+            disabled={disabled || idleDisabled}
+            onChange={(next) => save(next)}
+          />
+        </div>
+      );
+    }
+  }
+  const exhaustive: never = meta.control;
+  return exhaustive;
+}
+
+function FieldItem({ path, ctx }: { path: FieldPath; ctx: SectionProps }) {
+  const meta = FIELDS[path];
+  const locked = isGlobalOnly(path) && ctx.scope === 'project';
+  const state = rowMeta(ctx, path);
+  const hint = [meta.hint, defaultText(ctx.defaults, path)].filter(Boolean).join('；');
+  return (
+    <FieldRow
+      label={meta.label}
+      hint={hint}
+      disabled={locked}
+      marked={locked ? '项目级不支持' : undefined}
+      source={state.source}
+      effectiveText={state.effectiveText}
+      overrideNote={state.overrideNote}
+    >
+      <FieldControl
+        path={path}
+        meta={meta}
+        ctx={ctx}
+        configured={valueAt(ctx.values, path)}
+        locked={locked}
+      />
+    </FieldRow>
+  );
 }
 
 export function ModelSection(props: SectionProps) {
-  const { scope, values, defaults, providers, models, saving, onSave } = props;
-  const level = values.defaultThinkingLevel ?? null;
-  const provider = values.defaultProvider ?? null;
-  const activeProvider = provider ?? providers[0] ?? null;
-  const modelOptions = models
-    .filter((item) => !activeProvider || item.provider === activeProvider)
-    .map((item) => ({ value: item.id, label: item.id }));
-
-  // 换提供商时，旧模型若不属于该提供商就一并清掉，避免写出不匹配的组合
-  const changeProvider = (next: string) => {
-    const stillValid = models.some(
-      (item) => item.provider === next && item.id === values.defaultModel,
-    );
-    onSave(
-      stillValid ? { defaultProvider: next } : { defaultProvider: next, defaultModel: null },
-      '默认提供商',
-    );
-  };
-
   return (
     <Section title="模型与工具" note="默认值只影响新会话，已打开的会话需要重新选择模型。">
-      <FieldRow label="默认提供商" hint={`默认值 ${defaults.defaultProvider ?? '未设置'}`}>
-        <Select
-          value={provider}
-          disabled={saving !== null}
-          options={providers.map((item) => ({ value: item, label: item }))}
-          onChange={changeProvider}
-        />
-      </FieldRow>
-      <FieldRow label="默认模型" hint={`默认值 ${defaults.defaultModel ?? '未设置'}`}>
-        {modelOptions.length ? (
-          <Select
-            value={values.defaultModel ?? null}
-            disabled={saving !== null}
-            options={modelOptions}
-            onChange={(next) => onSave({ defaultModel: next }, '默认模型')}
-          />
-        ) : (
-          <TextInput
-            value={values.defaultModel ?? null}
-            placeholder="provider/model"
-            disabled={saving !== null}
-            onChange={(next) => onSave({ defaultModel: next }, '默认模型')}
-          />
-        )}
-      </FieldRow>
-      <FieldRow label="思考层级" hint={`默认值 ${defaults.defaultThinkingLevel ?? '未设置'}`}>
-        <Select
-          value={level}
-          disabled={saving !== null}
-          options={THINKING_LEVELS.map((item) => ({ value: item, label: item }))}
-          onChange={(next) => onSave({ defaultThinkingLevel: next }, '思考层级')}
-        />
-      </FieldRow>
-      <FieldRow label="默认工具" hint="以 + 开头表示追加，以 - 开头表示排除；纯名字会替换整个默认集">
-        <ToolTags
-          value={Array.isArray(values.defaultTools) ? values.defaultTools : []}
-          disabled={saving !== null}
-          onChange={(next) => onSave({ defaultTools: next }, '默认工具')}
-        />
-      </FieldRow>
-      <div className="settings-scope-hint">
-        当前写入：{scope === 'project' ? '项目 .pi/settings.json' : '用户级 agent/settings.json'}
-      </div>
+      {SECTION_FIELDS.model.map((path) => (
+        <FieldItem key={path} path={path} ctx={props} />
+      ))}
     </Section>
   );
 }
 
 export function ContextSection(props: SectionProps) {
-  const { values, defaults, saving, onSave } = props;
-  const compaction = values.compaction ?? {};
-  const fallback = defaults.compaction ?? {};
-
   return (
     <Section
       title="上下文压缩"
       note="会话接近模型上限时，pi 把较早的内容摘要成一段，保留最近的原文继续对话。"
     >
-      <FieldRow label="自动压缩" hint={`默认 ${fallback.enabled === false ? '关闭' : '开启'}`}>
-        <Toggle
-          value={compaction.enabled !== false}
-          disabled={saving !== null}
-          onChange={(next) => onSave({ compaction: { enabled: next } }, '自动压缩')}
-        />
-      </FieldRow>
-      <FieldRow
-        label="预留 token"
-        hint={`剩余低于该值时开始压缩，默认 ${fallback.reserveTokens ?? 16384}`}
-      >
-        <NumberInput
-          value={typeof compaction.reserveTokens === 'number' ? compaction.reserveTokens : null}
-          placeholder={String(fallback.reserveTokens ?? 16384)}
-          disabled={saving !== null}
-          onChange={(next) => onSave({ compaction: { reserveTokens: next } }, '预留 token')}
-        />
-      </FieldRow>
-      <FieldRow
-        label="保留最近 token"
-        hint={`压缩时原样保留的近期内容，默认 ${fallback.keepRecentTokens ?? 20000}`}
-      >
-        <NumberInput
-          value={
-            typeof compaction.keepRecentTokens === 'number' ? compaction.keepRecentTokens : null
-          }
-          placeholder={String(fallback.keepRecentTokens ?? 20000)}
-          disabled={saving !== null}
-          onChange={(next) => onSave({ compaction: { keepRecentTokens: next } }, '保留最近 token')}
-        />
-      </FieldRow>
+      {SECTION_FIELDS.context.map((path) => (
+        <FieldItem key={path} path={path} ctx={props} />
+      ))}
     </Section>
   );
 }
 
 export function NetworkSection(props: SectionProps) {
-  const { scope, values, defaults, saving, onSave } = props;
-  const idleDisabled = values.httpIdleTimeoutMs === 'disabled';
-  const idleValue =
-    typeof values.httpIdleTimeoutMs === 'number' ? values.httpIdleTimeoutMs : null;
-
   return (
-    <Section title="连接与安全" note="代理与信任策略只能写在用户级，项目级里的值 pi 不会读取。">
-      <FieldRow
-        label="HTTP 代理"
-        hint={defaults.httpProxy ? `默认 ${defaults.httpProxy}` : '留空表示不使用代理'}
-        disabled={locked(scope, true)}
-        marked={locked(scope, true) ? '项目级不支持' : undefined}
-      >
-        <TextInput
-          value={values.httpProxy ?? null}
-          placeholder="http://127.0.0.1:1088"
-          disabled={saving !== null || locked(scope, true)}
-          onChange={(next) => onSave({ httpProxy: next }, 'HTTP 代理')}
-        />
-      </FieldRow>
-      <FieldRow
-        label="空闲超时"
-        hint="毫秒；关闭后连接不会因为空闲被断开"
-        disabled={locked(scope, true)}
-        marked={locked(scope, true) ? '项目级不支持' : undefined}
-      >
-        <div className="setting-inline">
-          <Toggle
-            value={idleDisabled}
-            disabled={saving !== null || locked(scope, true)}
-            onChange={(next) =>
-              onSave({ httpIdleTimeoutMs: next ? 'disabled' : null }, '空闲超时')
-            }
-          />
-          <NumberInput
-            value={idleValue}
-            placeholder="默认"
-            disabled={saving !== null || idleDisabled || locked(scope, true)}
-            onChange={(next) => onSave({ httpIdleTimeoutMs: next }, '空闲超时')}
-          />
-        </div>
-      </FieldRow>
-      <FieldRow
-        label="项目信任"
-        hint="决定新项目是否加载其 .pi 下的扩展与配置"
-        disabled={locked(scope, true)}
-        marked={locked(scope, true) ? '项目级不支持' : undefined}
-      >
-        <Select
-          value={values.defaultProjectTrust ?? null}
-          options={TRUST_OPTIONS}
-          disabled={saving !== null || locked(scope, true)}
-          onChange={(next) => onSave({ defaultProjectTrust: next }, '项目信任')}
-        />
-      </FieldRow>
+    <Section
+      title="连接与安全"
+      note="标记“项目级不支持”的项 pi 只读取用户级，写进项目级文件也不会生效。"
+    >
+      {SECTION_FIELDS.network.map((path) => (
+        <FieldItem key={path} path={path} ctx={props} />
+      ))}
     </Section>
   );
 }
@@ -219,7 +350,9 @@ function ResourceList({ dir }: { dir: ConfigResourceDir | null }) {
     <div className="setting-res-list">
       {dir.items.map((item) => (
         <span key={item.path} className="setting-res-item" title={item.path}>
-          <span className={`setting-res-kind is-${item.kind}`}>{item.kind === 'dir' ? '目录' : '文件'}</span>
+          <span className={`setting-res-kind is-${item.kind}`}>
+            {item.kind === 'dir' ? '目录' : '文件'}
+          </span>
           <span className="setting-res-name">{item.name}</span>
           <span className="setting-res-date">{formatDate(item.mtimeMs)}</span>
         </span>
@@ -228,27 +361,54 @@ function ResourceList({ dir }: { dir: ConfigResourceDir | null }) {
   );
 }
 
+function PackageList({ value }: { value: unknown }) {
+  if (value === undefined) return <span className="setting-empty">未配置</span>;
+  if (!Array.isArray(value)) return <InvalidValue expected="数组" value={value} />;
+  const invalid = value.find(
+    (item) =>
+      typeof item !== 'string' &&
+      !(isPlainObject(item) && typeof item.source === 'string'),
+  );
+  if (invalid !== undefined) return <InvalidValue expected="字符串或含 source 的对象" value={invalid} />;
+  if (value.length === 0) return <span className="setting-empty">未配置</span>;
+  return (
+    <div className="setting-packages">
+      {value.map((item) => {
+        const source = typeof item === 'string' ? item : (item as { source: string }).source;
+        const name = source.split(/[\\/]/).filter(Boolean).pop();
+        if (!name) {
+          return (
+            <span key={source} className="setting-error">
+              包来源为空：{JSON.stringify(item)}
+            </span>
+          );
+        }
+        return (
+          <span key={source} className="setting-package" title={source}>
+            {name}
+          </span>
+        );
+      })}
+    </div>
+  );
+}
+
 export function ResourceSection(props: SectionProps) {
-  const { values, agentDir, resources, onReveal } = props;
-  const packages = Array.isArray(values.packages) ? values.packages : [];
+  const { scope, effective, sources, agentDir, resources, onReveal } = props;
+  const packages = valueAt(effective, 'packages');
+  const packageSource = sources.packages ?? 'default';
   const projectItems = (kind: keyof ConfigResources) => resources[kind].project?.items ?? [];
 
   return (
     <>
-      <Section title="已声明的包" note="来自 settings.json 的 packages，由 pi 自己加载与更新。">
-        <FieldRow label="包列表" hint={`${packages.length} 个`}>
-          <div className="setting-packages">
-            {packages.length === 0 && <span className="setting-empty">未配置</span>}
-            {packages.map((item: unknown) => {
-              const source = typeof item === 'string' ? item : String((item as any)?.source ?? '');
-              const name = source.split(/[\\/]/).filter(Boolean).pop() ?? source;
-              return (
-                <span key={source} className="setting-package" title={source}>
-                  {name}
-                </span>
-              );
-            })}
-          </div>
+      <Section title="已声明的包" note="合并用户级与项目级后实际加载的 packages，只读。">
+        <FieldRow
+          label="包列表"
+          hint={Array.isArray(packages) ? `${packages.length} 个` : undefined}
+          source={packageSource}
+          overrideNote={scope === 'global' && packageSource === 'project'}
+        >
+          <PackageList value={packages} />
         </FieldRow>
         <FieldRow label="目录" hint={agentDir}>
           <button type="button" className="btn" onClick={() => onReveal('agent')}>
@@ -285,10 +445,10 @@ export function ResourceSection(props: SectionProps) {
   );
 }
 
-export function AdvancedSection({ fileDoc, saving, onSaveDoc }: SectionProps) {
+export function AdvancedSection({ values, fileExists, saving, onSaveDoc }: SectionProps) {
   const [draft, setDraft] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const text = draft ?? JSON.stringify(fileDoc ?? {}, null, 2);
+  const text = draft ?? JSON.stringify(values, null, 2);
 
   const submit = () => {
     try {
@@ -308,7 +468,11 @@ export function AdvancedSection({ fileDoc, saving, onSaveDoc }: SectionProps) {
   return (
     <Section
       title="其它设置"
-      note="这里显示当前作用域文件的全部键，包括界面还没做控件的项。保存会用文本内容整体替换该文件。"
+      note={
+        fileExists
+          ? '这里显示当前作用域文件的全部键，包括界面还没做控件的项。保存会用文本内容整体替换该文件。'
+          : '当前作用域的文件尚未创建，保存后会新建。'
+      }
     >
       <textarea
         className="setting-json"

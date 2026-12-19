@@ -59,6 +59,7 @@ const manager = new SessionManager({
 const dispatch = createDispatcher(manager, {
   onEvent: (env) => write(env),
   piVersion: piInfo.version,
+  onGuiConfigChanged: () => logger.reconfigure(),
 });
 
 write({ type: 'ready', pid: process.pid, pi: { version: piInfo.version, shim: piInfo.shim } });

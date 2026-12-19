@@ -26,8 +26,11 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
 import { getVersion } from '@tauri-apps/api/app';
 import {
   BridgeClient,
+  Method,
+  isOutcomeUnknown,
   type BridgeStatus,
   type ContextApplyResult,
+  type ContextEdits,
   type ContextSnapshot,
   type EnvReport,
   type FileHit,
@@ -59,6 +62,11 @@ const SIDE_MAX = 640;
 
 const messageOf = (error: unknown): string =>
   error instanceof Error ? error.message : String(error);
+
+function formatRetryDelay(ms: number): string {
+  if (ms < 1000) return `${Math.max(0, Math.round(ms))} 毫秒`;
+  return `${Math.round(ms / 100) / 10} 秒`;
+}
 
 function formatWhen(iso: string | null): string | undefined {
   if (!iso) return undefined;
@@ -216,7 +224,7 @@ export default function App() {
         setEnv(report);
         // 版本检查是桥接自己的出站请求，失败只影响这一格，不升级成桥接错误
         return client
-          .request<UpdateInfo>('update_check', {}, 20000)
+          .request<UpdateInfo>(Method.UPDATE_CHECK, {}, 20000)
           .then((info) => {
             if (alive) setUpdate(info);
           })
@@ -233,7 +241,7 @@ export default function App() {
   const refresh = useCallback(async () => {
     setLoading(true);
     try {
-      const result = await client.request<{ sessions: SessionSummary[] }>('sessions', {}, 30000);
+      const result = await client.request<{ sessions: SessionSummary[] }>(Method.SESSIONS, {}, 30000);
       setSessions(result.sessions);
     } catch (error) {
       dispatch({ type: 'error', message: messageOf(error) });
@@ -251,7 +259,7 @@ export default function App() {
     const key = currentKey.current;
     if (!key) return;
     try {
-      const info = await client.request<MetaInfo>('meta', { key }, 60000);
+      const info = await client.request<MetaInfo>(Method.META, { key }, 60000);
       if (currentKey.current === key) setMeta(info);
     } catch {
       // 会话已关闭或桥接重建：保留旧快照即可
@@ -280,7 +288,7 @@ export default function App() {
     setContextLoading(true);
     setContextError(null);
     try {
-      const snapshot = await client.request<ContextSnapshot>('context_read', { key }, 60000);
+      const snapshot = await client.request<ContextSnapshot>(Method.CONTEXT_READ, { key }, 60000);
       if (currentKey.current === key) setContext(snapshot);
     } catch (error) {
       if (currentKey.current === key) setContextError(messageOf(error));
@@ -320,7 +328,7 @@ export default function App() {
         options.cwd = dir;
       }
       const openPromise = client
-        .request<{ sessionId: string | null; startup?: StartupInfo | null }>('open', { key, options }, 90000)
+        .request<{ sessionId: string | null; startup?: StartupInfo | null }>(Method.OPEN, { key, options }, 90000)
         .then((opened) => {
           if (stale()) return;
           setStartup(opened.startup ?? null);
@@ -335,7 +343,7 @@ export default function App() {
       if (target?.path) {
         try {
           const history = await client.request<{ messages: unknown[]; before: number; hasMore: boolean }>(
-            'history',
+            Method.HISTORY,
             { path: target.path, limit: 60 },
             30000,
           );
@@ -359,7 +367,7 @@ export default function App() {
       void openPromise.then(() => {
         if (stale()) return;
         return client
-          .request<MetaInfo>('meta', { key }, 60000)
+          .request<MetaInfo>(Method.META, { key }, 60000)
           .then((info) => {
             if (!stale()) setMeta(info);
           })
@@ -379,7 +387,7 @@ export default function App() {
     setLoadingOlder(true);
     try {
       const result = await client.request<{ messages: unknown[]; before: number; hasMore: boolean }>(
-        'history',
+        Method.HISTORY,
         { path: file, before: olderCursor, limit: 60 },
         30000,
       );
@@ -401,7 +409,7 @@ export default function App() {
       const cwd = current?.cwd;
       if (!cwd) return [];
       const result = await client.request<{ files: FileHit[] }>(
-        'files',
+        Method.FILES,
         { cwd, query: text, limit: 40 },
         20000,
       );
@@ -414,8 +422,8 @@ export default function App() {
     async (provider: string, id: string) => {
       if (!current) return;
       try {
-        await client.request('set_model', { key: current.key, provider, model: id }, 30000);
-        const info = await client.request<MetaInfo>('meta', { key: current.key }, 60000);
+        await client.request(Method.SET_MODEL, { key: current.key, provider, model: id }, 30000);
+        const info = await client.request<MetaInfo>(Method.META, { key: current.key }, 60000);
         setMeta(info);
       } catch (error) {
         dispatch({ type: 'error', message: messageOf(error) });
@@ -429,7 +437,7 @@ export default function App() {
       if (!current) return;
       setMeta((value) => (value ? { ...value, thinkingLevel: level } : value));
       try {
-        await client.request('set_thinking', { key: current.key, level }, 30000);
+        await client.request(Method.SET_THINKING, { key: current.key, level }, 30000);
       } catch (error) {
         dispatch({ type: 'error', message: messageOf(error) });
       }
@@ -449,7 +457,7 @@ export default function App() {
       if (!current) return;
       const cwd = current.cwd ?? null;
       try {
-        await client.request('close', { key: current.key }, 30000);
+        await client.request(Method.CLOSE, { key: current.key }, 30000);
       } catch {
         // 关不掉不影响后面按文件重开
       }
@@ -468,23 +476,25 @@ export default function App() {
 
   // 编辑只写副本：桥接造完副本并切过去之后，前端按新 sessionId 重新接管
   const applyContext = useCallback(
-    async (edits: { sections: Record<string, string>; messages: Record<string, string> }) => {
+    async (edits: ContextEdits) => {
       if (!current) return;
       setContextBusy(true);
       try {
         const result = await client.request<ContextApplyResult>(
-          'context_apply',
+          Method.CONTEXT_APPLY,
           { key: current.key, edits },
           300000,
         );
         await adoptSession(result.sessionId ?? null);
         setContext(null);
+        const appliedCount = result.applied.filter((item) => item.kind !== 'prune').length;
+        const pruned = result.applied.find((item) => item.kind === 'prune')?.removed ?? 0;
         const skipped = result.skipped?.length ?? 0;
-        notify(
-          skipped > 0
-            ? `已切换到副本：${result.applied.length} 处生效，${skipped} 处跳过`
-            : `已切换到副本：${result.applied.length} 处编辑生效`,
-        );
+        const parts: string[] = [];
+        if (appliedCount > 0) parts.push(`${appliedCount} 处编辑生效`);
+        if (pruned > 0) parts.push(`清理 ${pruned} 条已压缩条目`);
+        if (skipped > 0) parts.push(`${skipped} 处跳过`);
+        notify(`已切换到副本：${parts.join('，')}`);
       } catch (error) {
         dispatch({ type: 'error', message: messageOf(error) });
       } finally {
@@ -561,7 +571,7 @@ export default function App() {
   const renameSession = useCallback(
     async (session: SessionSummary, name: string) => {
       try {
-        await client.request('rename_session', { id: session.id, path: session.path, name }, 30000);
+        await client.request(Method.RENAME_SESSION, { id: session.id, path: session.path, name }, 30000);
         setSessions((list) => list.map((item) => (item.id === session.id ? { ...item, name } : item)));
         setCurrent((value) => (value && value.id === session.id ? { ...value, title: name } : value));
       } catch (error) {
@@ -574,7 +584,7 @@ export default function App() {
   const removeSession = useCallback(
     async (session: SessionSummary) => {
       try {
-        await client.request('delete_session', { id: session.id, path: session.path }, 30000);
+        await client.request(Method.DELETE_SESSION, { id: session.id, path: session.path }, 30000);
         if (current?.id === session.id) {
           currentKey.current = null;
           setCurrent(null);
@@ -612,7 +622,7 @@ export default function App() {
     async (id: string, response: UiResponse) => {
       if (!current) return;
       try {
-        await client.request('respond_ui', { key: current.key, id, response }, 15000);
+        await client.request(Method.RESPOND_UI, { key: current.key, id, response }, 15000);
         dispatch({ type: 'ui_answer', id });
       } catch (error) {
         // 回应失败说明这一帧已经作废，先把对话框收掉，避免卡住无法操作
@@ -635,8 +645,8 @@ export default function App() {
           const result = await client.request<{
             tokensBefore?: number;
             estimatedTokensAfter?: number;
-          }>('compact', { key, instructions: builtin.arg || null }, 900000);
-          const history = await client.request<{ messages: unknown[] }>('messages', { key }, 60000);
+          }>(Method.COMPACT, { key, instructions: builtin.arg || null }, 900000);
+          const history = await client.request<{ messages: unknown[] }>(Method.MESSAGES, { key }, 60000);
           dispatch({ type: 'hydrate', messages: history.messages });
           notify(
             result?.tokensBefore
@@ -681,7 +691,7 @@ export default function App() {
             notify('用法：/name 会话名称');
             return;
           }
-          await client.request('set_name', { key, name: builtin.arg }, 30000);
+          await client.request(Method.SET_NAME, { key, name: builtin.arg }, 30000);
           setCurrent((value) => (value && value.key === key ? { ...value, title: builtin.arg } : value));
           await refresh();
           notify('会话已改名为「' + builtin.arg + '」');
@@ -714,7 +724,7 @@ export default function App() {
           return;
         }
         case 'export': {
-          const result = await client.request<{ path: string }>('export', { key }, 180000);
+          const result = await client.request<{ path: string }>(Method.EXPORT, { key }, 180000);
           notify('已导出：' + result.path);
           return;
         }
@@ -726,7 +736,7 @@ export default function App() {
             tokens?: { total?: number };
             cost?: number;
             contextUsage?: { tokens?: number | null; contextWindow?: number; percent?: number | null };
-          }>('stats', { key }, 60000);
+          }>(Method.STATS, { key }, 60000);
           const usage = stats.contextUsage;
           notify(
             [
@@ -744,7 +754,7 @@ export default function App() {
         }
         case 'fork': {
           const list = await client.request<{ messages: { entryId: string; text: string }[] }>(
-            'fork_messages',
+            Method.FORK_MESSAGES,
             { key },
             60000,
           );
@@ -760,7 +770,7 @@ export default function App() {
           const picked = await askPick('从哪条提问分叉？会新建一个会话', items, `${items.length} 条提问`);
           if (!picked) return;
           const forked = await client.request<{ cancelled: boolean; sessionId?: string | null }>(
-            'fork',
+            Method.FORK,
             { key, entryId: picked },
             180000,
           );
@@ -776,7 +786,7 @@ export default function App() {
           const ok = await askConfirm('会在当前位置复制一份新会话，原会话保留。继续？');
           if (!ok) return;
           const cloned = await client.request<{ cancelled: boolean; sessionId?: string | null }>(
-            'clone',
+            Method.CLONE,
             { key },
             180000,
           );
@@ -810,7 +820,7 @@ export default function App() {
         }
         case 'tree': {
           const result = await client.request<{ tree: TreeNode[]; leafId: string | null }>(
-            'tree',
+            Method.TREE,
             { key },
             60000,
           );
@@ -822,7 +832,7 @@ export default function App() {
           const picked = await askPick('会话树：选一条提问在此分叉（原会话保留）', items, '灰色节点不可选');
           if (!picked) return;
           const forked = await client.request<{ cancelled: boolean; sessionId?: string | null }>(
-            'fork',
+            Method.FORK,
             { key, entryId: picked },
             180000,
           );
@@ -887,7 +897,7 @@ export default function App() {
       }
       try {
         await client.request<PromptResult>(
-          'prompt',
+          Method.PROMPT,
           {
             key: current.key,
             message: text,
@@ -905,7 +915,12 @@ export default function App() {
       } catch (error) {
         // 这一轮已经没有下游能推 settled 了，本地必须收尾，否则停止按钮会一直挂着
         dispatch({ type: 'interrupt_run' });
-        dispatch({ type: 'error', message: messageOf(error) });
+        dispatch({
+          type: 'error',
+          message: isOutcomeUnknown(error)
+            ? '消息可能已发出，请先检查会话再重试'
+            : messageOf(error),
+        });
       } finally {
         void refresh();
       }
@@ -932,7 +947,7 @@ export default function App() {
     if (!current) return;
     try {
       const result = await client.request<{ aborted: boolean; reason?: string }>(
-        'abort',
+        Method.ABORT,
         { key: current.key },
         30000,
       );
@@ -1192,6 +1207,16 @@ export default function App() {
                 loadingOlder={loadingOlder}
                 onLoadOlder={loadOlder}
               />
+              {state.retry && (
+                <div className="retry-banner" role="status">
+                  <span className="retry-banner-text">
+                    请求失败：{state.retry.errorMessage || '未知错误'}
+                  </span>
+                  <span className="retry-banner-meta">
+                    第 {state.retry.attempt}/{state.retry.maxAttempts} 次自动重试，{formatRetryDelay(state.retry.delayMs)}后开始
+                  </span>
+                </div>
+              )}
               <Composer
                 streaming={state.streaming}
                 draftKey={current.id ?? current.key}
@@ -1323,6 +1348,11 @@ export default function App() {
           client={client}
           cwd={current?.cwd ?? null}
           models={meta?.models ?? []}
+          bridge={bridge}
+          env={env}
+          guiVersion={guiVersion}
+          update={update}
+          issues={issues}
           onClose={() => setSettingsOpen(false)}
         />
       )}
