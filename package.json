@@ -1,6 +1,7 @@
 {
   "name": "@aspd199/pi-gui",
   "version": "0.3.1",
+  "license": "MIT",
   "type": "module",
   "scripts": {
     "dev": "tauri dev",
