@@ -22,6 +22,7 @@ import { SessionPanel, type ExtensionIssue } from './components/panels/SessionPa
 import { StartupPanel } from './components/panels/StartupPanel.tsx';
 import { ContextPanel } from './components/panels/ContextPanel.tsx';
 import { ContextEdit, PanelLeft, PanelLeftClose, Rocket, Session } from './components/icons.tsx';
+import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { getVersion } from '@tauri-apps/api/app';
 import {
@@ -43,7 +44,7 @@ import {
   type StartupInfo,
   type UpdateInfo,
 } from './lib/ipc.ts';
-import { initialState, reducer, type Block } from './state/store.ts';
+import { initialState, reducer, type Block, type PromptQueue } from './state/store.ts';
 import { BUILTIN_COMMANDS, isRuntimeCommandAllowed, parseBuiltin, type ParsedBuiltin } from './lib/commands.ts';
 import { flattenTree, type TreeNode } from './lib/session-tree.ts';
 import { useFocusTrap } from './lib/use-focus-trap.ts';
@@ -51,6 +52,7 @@ import { useFocusTrap } from './lib/use-focus-trap.ts';
 interface Current {
   key: string;
   id: string | null;
+  draftFrom?: string;
   title: string;
   cwd?: string;
 }
@@ -101,6 +103,7 @@ export default function App() {
 
   const [state, dispatch] = useReducer(reducer, initialState);
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
+  const [runningSessions, setRunningSessions] = useState<Set<string>>(() => new Set());
   const [projects, setProjects] = useState<Project[]>(readProjects);
   const [loading, setLoading] = useState(false);
   const [bridge, setBridge] = useState<BridgeStatus | null>(null);
@@ -135,15 +138,80 @@ export default function App() {
   const [update, setUpdate] = useState<UpdateInfo | null>(null);
   const [startup, setStartup] = useState<StartupInfo | null>(null);
   const [issues, setIssues] = useState<ExtensionIssue[]>([]);
+  const [readyKey, setReadyKey] = useState<string | null>(null);
   const [context, setContext] = useState<ContextSnapshot | null>(null);
   const [contextLoading, setContextLoading] = useState(false);
   const [contextError, setContextError] = useState<string | null>(null);
   const [contextBusy, setContextBusy] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
 
+  // 运行中的会话列表由桥接 LIST 决定，切换会话不影响后台运行标记
+  const refreshRunning = useCallback(async () => {
+    try {
+      const result = await client.request<{
+        sessions: { key: string; sessionId: string | null; state: string }[];
+      }>(Method.LIST, {}, 15000);
+      const next = new Set<string>();
+      for (const item of result.sessions) {
+        if (item.state !== 'streaming') continue;
+        next.add(item.key);
+        if (item.sessionId) next.add(item.sessionId);
+      }
+      setRunningSessions(next);
+    } catch {
+      // 桥接重启中：连接状态与后续事件会重新同步
+    }
+  }, [client]);
+
+  // 运行状态变更事件可能成批到达（重连回放），合并成一次 LIST 查询
+  const runningTimer = useRef<number | null>(null);
+  const scheduleRunning = useCallback(() => {
+    if (runningTimer.current !== null) return;
+    runningTimer.current = window.setTimeout(() => {
+      runningTimer.current = null;
+      void refreshRunning();
+    }, 120);
+  }, [refreshRunning]);
+
+  useEffect(
+    () => () => {
+      if (runningTimer.current !== null) window.clearTimeout(runningTimer.current);
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (!bridge?.running) {
+      setRunningSessions(new Set());
+      return;
+    }
+    void refreshRunning();
+  }, [bridge?.running, refreshRunning]);
+
   const currentKey = useRef<string | null>(null);
   const openSeq = useRef(0);
   const issueSeq = useRef(0);
+  const sessionKey = current?.key ?? null;
+  const currentRunning =
+    sessionKey !== null &&
+    (runningSessions.has(sessionKey) || (current?.id != null && runningSessions.has(current.id)));
+
+  // 左侧标记说在跑、输入框却已收尾时以桥接状态为准回正，避免两处长时间不一致
+  useEffect(() => {
+    if (sessionKey === null || readyKey !== sessionKey || state.streaming || !currentRunning) return;
+    const key = sessionKey;
+    void client
+      .request<{ state?: string; queue?: PromptQueue }>(Method.STATE, { key }, 15000)
+      .then((info) => {
+        if (currentKey.current !== key) return;
+        if (info.state === 'streaming') {
+          dispatch({ type: 'resume_streaming', queue: info.queue });
+        } else {
+          void refreshRunning();
+        }
+      })
+      .catch(() => undefined);
+  }, [client, currentKey, currentRunning, readyKey, refreshRunning, sessionKey, state.streaming]);
   // 桥接换代会发生在 onRecord 的闭包里，那里读不到最新 state，只能靠 ref 传
   const streamingRef = useRef(false);
   const notifyRef = useRef<(message: string) => void>(() => {});
@@ -198,9 +266,16 @@ export default function App() {
               dispatch({ type: 'interrupt_run' });
               notifyRef.current('连接已重建，上一轮回复已中断；发一条消息即可恢复当前会话');
             }
+            // 新桥接内存里没有这些会话，排队中的引导 / 后续消息也一并作废
+            dispatch({ type: 'event', event: { kind: 'queue', steering: [], followUp: [] } });
           }
           if (record?.type === 'fatal') dispatch({ type: 'error', message: record.error?.message ?? '桥接初始化失败' });
-          if (record?.type === 'event' && record.sessionKey === currentKey.current) {
+          const sessionKey = record?.type === 'event' ? record.sessionKey : null;
+          const kind = record?.type === 'event' ? record.event?.kind : null;
+          if (kind === 'run_start' || kind === 'settled' || kind === 'crashed' || kind === 'stopped') {
+            scheduleRunning();
+          }
+          if (record?.type === 'event' && sessionKey === currentKey.current) {
             if (record.event?.kind === 'extension_error') {
               issueSeq.current += 1;
               const issue: ExtensionIssue = {
@@ -236,7 +311,7 @@ export default function App() {
       alive = false;
       client.disconnect();
     };
-  }, [client]);
+  }, [client, scheduleRunning]);
 
   const refresh = useCallback(async () => {
     setLoading(true);
@@ -254,7 +329,7 @@ export default function App() {
     if (bridge?.running) void refresh();
   }, [bridge?.running, refresh]);
 
-  // 会话快照与统计都只在两处重取：每轮结束、切到会话面板（流式期间取也是旧值）
+  // 会话面板与上下文面板都只在两处重取：切到该面板或切换会话、每轮回复结束（流式期间取也是旧值）
   const refreshMeta = useCallback(async () => {
     const key = currentKey.current;
     if (!key) return;
@@ -265,17 +340,6 @@ export default function App() {
       // 会话已关闭或桥接重建：保留旧快照即可
     }
   }, [client]);
-
-  const wasStreaming = useRef(false);
-  useEffect(() => {
-    const previous = wasStreaming.current;
-    wasStreaming.current = state.streaming;
-    if (previous && !state.streaming) void refreshMeta();
-  }, [state.streaming, refreshMeta]);
-
-  useEffect(() => {
-    if (sidePanel === 'session') void refreshMeta();
-  }, [sidePanel, current?.key, refreshMeta]);
 
   // 上下文按需读取：只有切到该面板才拉，避免每次开关侧栏都读一遍会话文件
   const refreshContext = useCallback(async () => {
@@ -297,19 +361,38 @@ export default function App() {
     }
   }, [client]);
 
+  const wasStreaming = useRef(false);
   useEffect(() => {
+    const previous = wasStreaming.current;
+    wasStreaming.current = state.streaming;
+    if (!previous || state.streaming || !sessionKey || readyKey !== sessionKey) return;
+    void refreshMeta();
     if (sidePanel === 'context') void refreshContext();
-  }, [sidePanel, current?.key, refreshContext]);
+  }, [state.streaming, sidePanel, sessionKey, readyKey, refreshMeta, refreshContext]);
+
+  // OPEN 完成前会话尚未就绪，META / CONTEXT_READ 会打空；等 readyKey 对齐后再按面板读取
+  useEffect(() => {
+    if (!sessionKey || readyKey !== sessionKey) return;
+    if (sidePanel === 'session') void refreshMeta();
+    else if (sidePanel === 'context') void refreshContext();
+  }, [sidePanel, sessionKey, readyKey, refreshMeta, refreshContext]);
 
   const open = useCallback(
     async (target?: SessionSummary, cwd?: string) => {
       const dir = target?.cwd ?? cwd;
-      const key = target?.id ?? `new-${Date.now()}`;
+      const requestedKey = target?.id ?? `new-${Date.now()}`;
+      let key = requestedKey;
       const seq = openSeq.current + 1;
       openSeq.current = seq;
-      currentKey.current = key;
-      setCurrent({ key, id: target?.id ?? null, title: target?.name || target?.preview || '新会话', cwd: dir });
+      currentKey.current = requestedKey;
+      setCurrent({
+        key: requestedKey,
+        id: target?.id ?? null,
+        title: target?.name || target?.preview || '新会话',
+        cwd: dir,
+      });
       setCurrentPath(target?.path ?? null);
+      setReadyKey(null);
       setMeta(null);
       setStartup(null);
       setIssues([]);
@@ -328,13 +411,41 @@ export default function App() {
         options.cwd = dir;
       }
       const openPromise = client
-        .request<{ sessionId: string | null; startup?: StartupInfo | null }>(Method.OPEN, { key, options }, 90000)
+        .request<{
+          key?: string;
+          sessionId: string | null;
+          state?: string;
+          queue?: { steering?: string[]; followUp?: string[] };
+          startup?: StartupInfo | null;
+        }>(Method.OPEN, { key, options }, 90000)
         .then((opened) => {
           if (stale()) return;
-          setStartup(opened.startup ?? null);
-          if (opened.sessionId) {
-            setCurrent((value) => (value && value.key === key ? { ...value, id: opened.sessionId } : value));
+          // 桥接可能按 sessionId 复用另一个 key 下的会话，后续请求与事件都要认它返回的 key
+          const actualKey = opened.key ?? key;
+          if (actualKey !== key) {
+            key = actualKey;
+            currentKey.current = actualKey;
           }
+          setStartup(opened.startup ?? null);
+          setCurrent((value) => {
+            if (!value || (value.key !== requestedKey && value.key !== actualKey)) return value;
+            return {
+              ...value,
+              key: actualKey,
+              ...(opened.sessionId ? { id: opened.sessionId } : {}),
+              ...(opened.sessionId && !value.id ? { draftFrom: requestedKey } : {}),
+            };
+          });
+          if (opened.state === 'streaming') {
+            dispatch({
+              type: 'resume_streaming',
+              queue: {
+                steering: opened.queue?.steering ?? [],
+                followUp: opened.queue?.followUp ?? [],
+              },
+            });
+          }
+          setReadyKey(actualKey);
         })
         .catch((error: unknown) => {
           if (!stale()) dispatch({ type: 'error', message: messageOf(error) });
@@ -453,7 +564,7 @@ export default function App() {
 
   // fork / clone 已把结果写进新会话文件：关掉旧进程再按 id 打开，避免两个 key 指向同一文件
   const adoptSession = useCallback(
-    async (sessionId: string | null) => {
+    async (session: { id: string | null; path?: string | null }) => {
       if (!current) return;
       const cwd = current.cwd ?? null;
       try {
@@ -461,11 +572,12 @@ export default function App() {
       } catch {
         // 关不掉不影响后面按文件重开
       }
-      const known = sessions.find((item) => item.id === sessionId);
+      const known = session.id ? sessions.find((item) => item.id === session.id) : undefined;
       if (known) {
         await open(known);
-      } else if (sessionId && cwd) {
-        await open({ id: sessionId, cwd } as SessionSummary, cwd);
+      } else if (session.id && cwd) {
+        // 带 path 才能让 open 走 HISTORY 载入消息，否则切到副本后对话与旧消息游标为空
+        await open({ id: session.id, cwd, path: session.path ?? '' } as SessionSummary, cwd);
       } else if (cwd) {
         await open(undefined, cwd);
       }
@@ -485,8 +597,8 @@ export default function App() {
           { key: current.key, edits },
           300000,
         );
-        await adoptSession(result.sessionId ?? null);
         setContext(null);
+        await adoptSession({ id: result.sessionId ?? null, path: result.path ?? result.sessionFile ?? null });
         const appliedCount = result.applied.filter((item) => item.kind !== 'prune').length;
         const pruned = result.applied.find((item) => item.kind === 'prune')?.removed ?? 0;
         const skipped = result.skipped?.length ?? 0;
@@ -556,7 +668,6 @@ export default function App() {
 
   const addProject = useCallback(async () => {
     try {
-      const { invoke } = await import('@tauri-apps/api/core');
       const dir = await invoke<string | null>('pick_folder');
       if (!dir) return;
       setProjects((list) =>
@@ -604,7 +715,6 @@ export default function App() {
     async (session: SessionSummary) => {
       try {
         const dir = session.cwd || session.path.replace(/[\\/][^\\/]+$/, '');
-        const { invoke } = await import('@tauri-apps/api/core');
         await invoke('open_folder', { path: dir });
       } catch (error) {
         notify('打开文件夹失败：' + messageOf(error));
@@ -648,6 +758,9 @@ export default function App() {
           }>(Method.COMPACT, { key, instructions: builtin.arg || null }, 900000);
           const history = await client.request<{ messages: unknown[] }>(Method.MESSAGES, { key }, 60000);
           dispatch({ type: 'hydrate', messages: history.messages });
+          // 压缩不经过流式结束事件，面板数据在这里补一次
+          void refreshMeta();
+          if (sidePanel === 'context') void refreshContext();
           notify(
             result?.tokensBefore
               ? `已压缩：约 ${result.tokensBefore} → ${result.estimatedTokensAfter ?? '?'} tokens`
@@ -769,32 +882,32 @@ export default function App() {
           }));
           const picked = await askPick('从哪条提问分叉？会新建一个会话', items, `${items.length} 条提问`);
           if (!picked) return;
-          const forked = await client.request<{ cancelled: boolean; sessionId?: string | null }>(
-            Method.FORK,
-            { key, entryId: picked },
-            180000,
-          );
+          const forked = await client.request<{
+            cancelled: boolean;
+            sessionId?: string | null;
+            sessionFile?: string | null;
+          }>(Method.FORK, { key, entryId: picked }, 180000);
           if (forked.cancelled) {
             notify('分叉被 pi 取消');
             return;
           }
-          await adoptSession(forked.sessionId ?? null);
+          await adoptSession({ id: forked.sessionId ?? null, path: forked.sessionFile ?? null });
           notify('已从该提问分叉出新会话');
           return;
         }
         case 'clone': {
           const ok = await askConfirm('会在当前位置复制一份新会话，原会话保留。继续？');
           if (!ok) return;
-          const cloned = await client.request<{ cancelled: boolean; sessionId?: string | null }>(
-            Method.CLONE,
-            { key },
-            180000,
-          );
+          const cloned = await client.request<{
+            cancelled: boolean;
+            sessionId?: string | null;
+            sessionFile?: string | null;
+          }>(Method.CLONE, { key }, 180000);
           if (cloned.cancelled) {
             notify('复制被 pi 取消');
             return;
           }
-          await adoptSession(cloned.sessionId ?? null);
+          await adoptSession({ id: cloned.sessionId ?? null, path: cloned.sessionFile ?? null });
           notify('已复制会话');
           return;
         }
@@ -831,16 +944,16 @@ export default function App() {
           }
           const picked = await askPick('会话树：选一条提问在此分叉（原会话保留）', items, '灰色节点不可选');
           if (!picked) return;
-          const forked = await client.request<{ cancelled: boolean; sessionId?: string | null }>(
-            Method.FORK,
-            { key, entryId: picked },
-            180000,
-          );
+          const forked = await client.request<{
+            cancelled: boolean;
+            sessionId?: string | null;
+            sessionFile?: string | null;
+          }>(Method.FORK, { key, entryId: picked }, 180000);
           if (forked.cancelled) {
             notify('分叉被 pi 取消');
             return;
           }
-          await adoptSession(forked.sessionId ?? null);
+          await adoptSession({ id: forked.sessionId ?? null, path: forked.sessionFile ?? null });
           notify('已回到该节点，并生成新分支');
           return;
         }
@@ -856,9 +969,12 @@ export default function App() {
       notify,
       open,
       refresh,
+      refreshContext,
+      refreshMeta,
       selectModel,
       selectThinking,
       sessions,
+      sidePanel,
       state.messages,
     ],
   );
@@ -895,11 +1011,12 @@ export default function App() {
           return;
         }
       }
+      const key = current.key;
       try {
         await client.request<PromptResult>(
           Method.PROMPT,
           {
-            key: current.key,
+            key,
             message: text,
             options: {
               // 桥接重启或会话被回收后靠这两个字段接回原文件，否则 pi 会在宿主默认目录新建空会话
@@ -913,14 +1030,26 @@ export default function App() {
           86400000,
         );
       } catch (error) {
-        // 这一轮已经没有下游能推 settled 了，本地必须收尾，否则停止按钮会一直挂着
-        dispatch({ type: 'interrupt_run' });
-        dispatch({
-          type: 'error',
-          message: isOutcomeUnknown(error)
-            ? '消息可能已发出，请先检查会话再重试'
-            : messageOf(error),
-        });
+        // 旧会话在后台结束时当前可能已切到别的会话，只允许收尾它自己的视图
+        if (currentKey.current === key) {
+          dispatch({
+            type: 'error',
+            message: isOutcomeUnknown(error)
+              ? '消息可能已发出，请先检查会话再重试'
+              : messageOf(error),
+          });
+          // 引导 / 排队失败时本轮可能仍在运行，先向桥接确认再决定是否收尾
+          void client
+            .request<{ state?: string }>(Method.STATE, { key }, 15000)
+            .then((info) => {
+              if (currentKey.current !== key) return;
+              if (info.state === 'streaming') dispatch({ type: 'resume_streaming' });
+              else dispatch({ type: 'interrupt_run' });
+            })
+            .catch(() => {
+              if (currentKey.current === key) dispatch({ type: 'interrupt_run' });
+            });
+        }
       } finally {
         void refresh();
       }
@@ -945,18 +1074,21 @@ export default function App() {
 
   const abort = useCallback(async () => {
     if (!current) return;
+    const key = current.key;
     try {
       const result = await client.request<{ aborted: boolean; reason?: string }>(
         Method.ABORT,
-        { key: current.key },
+        { key },
         30000,
       );
+      if (currentKey.current !== key) return;
       // 后端说没有这个会话，说明本来没在跑；正常中断不在这里收尾，交给随后的 agent_settled 打断回复
       if (!result?.aborted) {
         dispatch({ type: 'interrupt_run' });
         notify('会话已断开，这一轮已结束；发一条消息即可恢复当前会话');
       }
     } catch (error) {
+      if (currentKey.current !== key) return;
       // 请求本身失败说明桥接没响应，这种情况下 settled 也不会到达
       dispatch({ type: 'interrupt_run' });
       dispatch({ type: 'error', message: messageOf(error) });
@@ -1115,6 +1247,7 @@ export default function App() {
       <div className="shell-sidebar" aria-hidden={!sidebarOpen}>
         <SessionList
           sessions={sessions}
+          runningIds={runningSessions}
           projects={projects}
           currentId={current?.id ?? null}
           currentCwd={current?.cwd ?? null}
@@ -1201,6 +1334,7 @@ export default function App() {
             <>
               <Conversation
                 messages={state.messages}
+                queue={state.queue}
                 streaming={state.streaming}
                 opening={opening}
                 hasOlder={hasOlder}
@@ -1220,6 +1354,7 @@ export default function App() {
               <Composer
                 streaming={state.streaming}
                 draftKey={current.id ?? current.key}
+                draftFrom={current.draftFrom ?? null}
                 history={promptHistory}
                 cwd={current.cwd ?? null}
                 models={meta?.models ?? []}

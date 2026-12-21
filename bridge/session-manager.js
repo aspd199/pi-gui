@@ -40,11 +40,20 @@ export class SessionManager {
     }
   }
 
+  // 新会话的占位 key 与落盘后的 sessionId 是同一个会话：按任一找到就复用，避免同文件起两个 pi 进程
+  #findBySessionId(sessionId) {
+    if (!sessionId) return null;
+    for (const session of this.#sessions.values()) {
+      if (session.sessionId === sessionId) return session;
+    }
+    return null;
+  }
+
   async #openImpl(key, options = {}) {
-    const existing = this.#sessions.get(key);
+    const existing = this.#sessions.get(key) ?? this.#findBySessionId(key);
     if (existing) {
-      this.#remember(key, options, existing.sessionId);
-      this.#touch(key);
+      this.#remember(existing.key, options, existing.sessionId);
+      this.#touch(existing.key);
       await existing.start();
       return existing;
     }
@@ -70,7 +79,7 @@ export class SessionManager {
   }
 
   get(key) {
-    return this.#sessions.get(key) ?? null;
+    return this.#sessions.get(key) ?? this.#findBySessionId(key);
   }
 
   list() {
@@ -114,6 +123,7 @@ export class SessionManager {
 
   // 同一会话的 prompt 串行化，避免两个请求同时写同一个 pi 进程
   enqueue(key, task) {
+    key = this.get(key)?.key ?? key;
     const prev = this.#queues.get(key) ?? Promise.resolve();
     const next = prev.then(task, task);
     this.#queues.set(
@@ -130,23 +140,25 @@ export class SessionManager {
       if (options[field]) identity[field] = options[field];
     }
     const session = await this.open(key, identity);
-    this.#touch(key);
+    const actualKey = session.key;
+    this.#touch(actualKey);
     // steer / followUp 是插队消息，排在上一轮 settled 之后就没意义了
     if (options.behavior === 'steer' || options.behavior === 'followUp') {
       return session.prompt(message, options);
     }
-    return this.enqueue(key, () => session.prompt(message, options));
+    return this.enqueue(actualKey, () => session.prompt(message, options));
   }
 
   async close(key) {
-    const session = this.#sessions.get(key);
+    const session = this.get(key);
     if (!session) return false;
+    const actualKey = session.key;
     // fork / clone 之后 sessionId 会变，回收时记下最新的，重建才能接回同一个文件
-    this.#remember(key, {}, session.sessionId);
+    this.#remember(actualKey, {}, session.sessionId);
     await session.stop();
-    this.#sessions.delete(key);
-    this.#queues.delete(key);
-    this.#touched.delete(key);
+    this.#sessions.delete(actualKey);
+    this.#queues.delete(actualKey);
+    this.#touched.delete(actualKey);
     return true;
   }
 

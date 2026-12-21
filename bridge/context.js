@@ -133,9 +133,81 @@ function compactionState(branch) {
   return { entry, index, skipped };
 }
 
+// 工具调用与对应 toolResult 必须成对移除，删除任意一方时要能找到整组消息
+function toolGroups(branch) {
+  const parent = new Map();
+  const ensure = (id) => {
+    if (!parent.has(id)) parent.set(id, id);
+  };
+  const find = (id) => {
+    let root = id;
+    while (parent.get(root) !== root) root = parent.get(root);
+    return root;
+  };
+  const union = (a, b) => {
+    ensure(a);
+    ensure(b);
+    const left = find(a);
+    const right = find(b);
+    if (left !== right) parent.set(left, right);
+  };
+  const callOwner = new Map();
+  for (const entry of branch) {
+    if (entry.type !== 'message') continue;
+    const message = entry.message;
+    for (const block of blocksOf(message?.content)) {
+      if (block?.type !== 'toolCall' && block?.type !== 'tool_call') continue;
+      if (typeof block.id === 'string' && block.id) callOwner.set(block.id, entry.id);
+    }
+    if (message?.role === 'toolResult' && typeof message.toolCallId === 'string') {
+      const owner = callOwner.get(message.toolCallId);
+      if (owner) union(owner, entry.id);
+    }
+  }
+  const components = new Map();
+  for (const entry of branch) {
+    if (entry.type !== 'message') continue;
+    ensure(entry.id);
+    const root = find(entry.id);
+    const list = components.get(root) ?? [];
+    list.push(entry.id);
+    components.set(root, list);
+  }
+  return (entryId) => {
+    ensure(entryId);
+    return components.get(find(entryId)) ?? [entryId];
+  };
+}
+
+// context_edit 按 targetId 取最新一条，语义与 pi 的 buildSessionProjection 一致
+export function contextEditsOf(branch) {
+  const edits = new Map();
+  for (const entry of branch) {
+    if (entry?.type === 'context_edit' && typeof entry.targetId === 'string') {
+      edits.set(entry.targetId, entry);
+    }
+  }
+  return edits;
+}
+
+// replacement 为 null 表示从模型上下文移除该条；非空则按 pi 规则替换 content
+export function projectEditedMessage(message, edit) {
+  if (!edit) return message;
+  if (edit.replacement === null) return null;
+  const replacement = edit.replacement;
+  if (!replacement || typeof replacement !== 'object' || replacement.content === undefined) return message;
+  const content =
+    (message.role === 'assistant' || message.role === 'toolResult') && typeof replacement.content === 'string'
+      ? [{ type: 'text', text: replacement.content }]
+      : replacement.content;
+  return { ...message, content };
+}
+
 export function readContext(sessionFile, leafId) {
   const { header, branch } = loadSession(sessionFile, leafId);
   const compaction = compactionState(branch);
+  const groupOf = toolGroups(branch);
+  const edits = contextEditsOf(branch);
 
   const sections = new Map();
   const contentParts = [];
@@ -154,26 +226,29 @@ export function readContext(sessionFile, leafId) {
   let index = 0;
   for (const entry of branch) {
     if (entry.type !== 'message') continue;
+    const message = projectEditedMessage(entry.message, edits.get(entry.id));
+    if (!message) continue;
     index += 1;
     const compacted = Boolean(compaction && compaction.skipped.has(entry.id));
-    let blocks = blockList(entry.message);
+    let blocks = blockList(message);
     if (compacted) {
       blocks = blocks.map((block) => ({ ...block, editable: false, reason: '已被压缩摘要替代' }));
     }
-    const classified = classify(entry.message, blocks);
+    const classified = classify(message, blocks);
     const editable = compacted ? false : classified.editable;
     const reason = compacted ? '已被压缩摘要替代' : classified.reason;
     messages.push({
       entryId: entry.id,
       index,
-      role: entry.message?.role ?? 'unknown',
-      timestamp: entry.timestamp ?? entry.message?.timestamp ?? null,
-      text: textOf(entry.message?.content),
+      role: message?.role ?? 'unknown',
+      timestamp: entry.timestamp ?? message?.timestamp ?? null,
+      text: textOf(message?.content),
       editable,
       reason,
       tools: classified.tools,
       compacted,
       blocks,
+      groupEntryIds: groupOf(entry.id),
     });
   }
 

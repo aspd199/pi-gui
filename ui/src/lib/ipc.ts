@@ -18,6 +18,11 @@ export type {
   ConfigSource,
   ConfigSchemaField,
   ConfigRevealTarget,
+  SystemFileName,
+  SystemAgentsScope,
+  SystemAgentsFile,
+  SystemFileInfo,
+  SystemFilesSnapshot,
   RuntimeTool,
   RuntimeMcpReach,
   RuntimeMcpServer,
@@ -174,6 +179,7 @@ export interface ContextMessage {
   tools: string[];
   compacted: boolean;
   blocks: ContextBlock[];
+  groupEntryIds?: string[];
 }
 
 export interface ContextSnapshot {

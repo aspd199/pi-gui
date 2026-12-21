@@ -5,6 +5,7 @@ import {
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
 } from 'react';
+import { invoke } from '@tauri-apps/api/core';
 import type { CommandInfo, FileHit, ImagePayload, ModelInfo, PromptBehavior } from '../lib/ipc.ts';
 import { BUILTIN_COMMANDS, isRuntimeCommandAllowed, parseBuiltin } from '../lib/commands.ts';
 import { MenuSelect } from './MenuSelect.tsx';
@@ -66,6 +67,7 @@ const THINKING_LABELS: Record<string, string> = {
 export function Composer({
   streaming,
   draftKey,
+  draftFrom,
   history,
   cwd,
   models,
@@ -82,6 +84,8 @@ export function Composer({
 }: {
   streaming: boolean;
   draftKey: string;
+  // draftKey 由占位 key 变成正式会话 id 时传入旧 key：只转移草稿，不重置输入
+  draftFrom?: string | null;
   history: string[];
   cwd: string | null;
   models: ModelInfo[];
@@ -113,10 +117,17 @@ export function Composer({
   const cardRef = useRef<HTMLDivElement>(null);
   const valueRef = useRef('');
   const stashRef = useRef('');
+  // 草稿每键同步写会卡顿：停止输入 300ms 再落盘，切会话/卸载时立即冲刷
+  const draft = useRef<{ key: string; text: string }>({ key: draftKey, text: value });
+  const draftFromRef = useRef<string | null>(draftFrom ?? null);
+  draftFromRef.current = draftFrom ?? null;
+  const draftTimer = useRef<number | null>(null);
 
   valueRef.current = value;
 
   useEffect(() => {
+    // 新会话拿到正式 id 只是草稿换归属，不能当成切会话清空正在输入的内容
+    if (draftKey !== draft.current.key && draftFromRef.current === draft.current.key) return;
     const saved = localStorage.getItem('draft:' + draftKey) ?? '';
     setValue(saved);
     valueRef.current = saved;
@@ -126,10 +137,6 @@ export function Composer({
     inputRef.current?.focus();
   }, [draftKey]);
 
-  // 草稿每键同步写会卡顿：停止输入 300ms 再落盘，切会话/卸载时立即冲刷
-  const draft = useRef<{ key: string; text: string }>({ key: draftKey, text: value });
-  const draftTimer = useRef<number | null>(null);
-
   useEffect(() => {
     if (draft.current.key !== draftKey) {
       if (draftTimer.current) {
@@ -137,9 +144,16 @@ export function Composer({
         draftTimer.current = null;
       }
       const { key, text } = draft.current;
+      const carried = draftFromRef.current === key;
+      draft.current = { key: draftKey, text: value };
+      if (carried) {
+        localStorage.removeItem('draft:' + key);
+        if (value) localStorage.setItem('draft:' + draftKey, value);
+        else localStorage.removeItem('draft:' + draftKey);
+        return;
+      }
       if (text) localStorage.setItem('draft:' + key, text);
       else localStorage.removeItem('draft:' + key);
-      draft.current = { key: draftKey, text: value };
       return;
     }
     draft.current = { key: draftKey, text: value };
@@ -326,7 +340,6 @@ export function Composer({
     const candidates = paths.filter((path) => IMAGE_EXT.test(path));
     if (candidates.length === 0) return false;
     if (!imageAllowed()) return true;
-    const { invoke } = await import('@tauri-apps/api/core');
     const added: AttachedImage[] = [];
     for (const path of candidates) {
       try {
@@ -382,7 +395,6 @@ export function Composer({
   // 一个按钮同时管两类附件：图片进图片区，其它文件按 @ 路径插入
   const pickAttachments = async () => {
     try {
-      const { invoke } = await import('@tauri-apps/api/core');
       const picked = await invoke<string[]>('pick_files');
       if (picked.length === 0) {
         inputRef.current?.focus();

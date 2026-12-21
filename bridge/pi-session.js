@@ -1,6 +1,12 @@
+import { existsSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { BridgeError, ErrorCode, normalizeError, withTimeout } from './errors.js';
 import { loadSdk, resolvePi } from './resolve-pi.js';
 import { readContext, writeEditedCopy, readRuntime } from './context.js';
+import { guiDir } from './gui-config.js';
+
+const PREAMBLE_EXTENSION = fileURLToPath(new URL('./preamble-extension.js', import.meta.url));
 
 export const SessionState = Object.freeze({
   IDLE: 'idle',
@@ -67,6 +73,13 @@ export function mapEvent(raw) {
       if (inner?.type === 'thinking_delta') return { kind: 'thinking', delta: inner.delta, raw };
       return null;
     }
+    case 'queue_update':
+      return {
+        kind: 'queue',
+        steering: Array.isArray(raw.steering) ? raw.steering.map(String) : [],
+        followUp: Array.isArray(raw.followUp) ? raw.followUp.map(String) : [],
+        raw: { type: raw.type },
+      };
     case 'tool_execution_start':
       return { kind: 'tool_start', tool: raw.toolName, callId: raw.toolCallId, raw };
     case 'tool_execution_update':
@@ -111,6 +124,7 @@ export class PiSession {
   #listeners = new Set();
   #uiState = new Map();
   #pendingUi = new Map();
+  #queue = { steering: [], followUp: [] };
   #settleWaiters = [];
   #sessionId = null;
   #sessionFile = null;
@@ -148,6 +162,11 @@ export class PiSession {
 
   get pendingUi() {
     return [...this.#pendingUi.values()];
+  }
+
+  // 排队中的引导 / 后续消息：pi 只在真正送达时才产出用户消息事件，切回会话靠它立即还原
+  get queue() {
+    return { steering: [...this.#queue.steering], followUp: [...this.#queue.followUp] };
   }
 
   // 最近一次启动的实况：参数、工作目录、耗时。已就绪的会话再次 start() 不会覆盖它
@@ -239,10 +258,6 @@ export class PiSession {
       return { disposition, settled: true };
     } catch (err) {
       const error = normalizeError(err, ErrorCode.COMMAND_FAILED);
-      if (error.code === ErrorCode.TIMEOUT) {
-        // 心跳超时只说明长时间没有事件，不代表 pi 停了：进程活着就保持 streaming，死了由存活探测拉回
-        this.#checkAlive();
-      }
       if (error.code === ErrorCode.PROCESS_EXITED) {
         this.#discardClient();
       }
@@ -289,8 +304,9 @@ export class PiSession {
     }
     const client = await this.#ensureClient();
     try {
-      return await withTimeout(
-        client.compact(instructions || undefined),
+      return await this.#sendLong(
+        client,
+        { type: 'compact', customInstructions: instructions || undefined },
         this.#options.compactTimeoutMs ?? 600000,
         '压缩上下文',
       );
@@ -352,7 +368,8 @@ export class PiSession {
     const client = await this.#ensureClient();
     const state = await client.getState();
     const sessionFile = state?.sessionFile ?? this.#sessionFile;
-    if (!sessionFile) {
+    // 新会话在首条消息落盘前 getSessionFile() 已返回预定路径但文件尚不存在，存在性必须核对
+    if (!sessionFile || !existsSync(sessionFile)) {
       throw new BridgeError(ErrorCode.BAD_STATE, '会话还没有落盘，先发一条消息再编辑上下文');
     }
     const tree = await client.getTree();
@@ -465,10 +482,11 @@ export class PiSession {
             }
           : null,
       })),
-      // 工具与 MCP 没有 RPC 接口，从会话记录的系统消息还原；会话未落盘时没有可还原的内容
-      runtime: (state?.sessionFile ?? this.#sessionFile)
-        ? readRuntime(state?.sessionFile ?? this.#sessionFile)
-        : null,
+      // 工具与 MCP 没有 RPC 接口，从会话记录的系统消息还原；新会话首条消息落盘前文件还不存在，跳过
+      runtime: (() => {
+        const sessionFile = state?.sessionFile ?? this.#sessionFile;
+        return sessionFile && existsSync(sessionFile) ? readRuntime(sessionFile) : null;
+      })(),
       session: {
         sessionId: state?.sessionId ?? null,
         sessionFile: state?.sessionFile ?? null,
@@ -533,6 +551,50 @@ export class PiSession {
     return this.#client?.getStderr?.() ?? '';
   }
 
+  // pi 的 RpcClient.send 对外部命令固定 30 秒即判响应超时，compact 等耗时模型调用的命令会在摘要返回前先被拒绝。
+  // 复用客户端的请求表与写通道自行等待，超时时间由调用方控制。
+  /**
+   * @param {any} client
+   * @param {Record<string, unknown>} command
+   * @param {number} timeoutMs
+   * @param {string} label
+   */
+  async #sendLong(client, command, timeoutMs, label) {
+    const stdin = client.process?.stdin ?? client.child?.stdin ?? null;
+    const pending = client.pendingRequests;
+    const available =
+      stdin &&
+      !stdin.destroyed &&
+      stdin.writable &&
+      !client.exitError &&
+      client.process?.exitCode === null &&
+      pending instanceof Map &&
+      typeof client.requestId === 'number';
+    if (!available) {
+      const response = await client.send(command);
+      if (!response.success) throw new Error(response.error);
+      return response.data;
+    }
+    const id = `req_${++client.requestId}`;
+    const reply = new Promise((resolve, reject) => {
+      pending.set(id, { resolve, reject });
+      try {
+        stdin.write(`${JSON.stringify({ ...command, id })}\n`, (error) => {
+          if (error) reject(error);
+        });
+      } catch (error) {
+        reject(error);
+      }
+    });
+    try {
+      const response = await withTimeout(reply, timeoutMs, label);
+      if (!response.success) throw new Error(response.error);
+      return response.data;
+    } finally {
+      pending.delete(id);
+    }
+  }
+
   async #ensureClient() {
     if (this.#client) return this.#client;
     const piInfo = this.#options.piInfo ?? resolvePi();
@@ -541,14 +603,17 @@ export class PiSession {
     if (typeof RpcClient !== 'function') {
       throw new BridgeError(ErrorCode.PI_START_FAILED, 'SDK 未导出 RpcClient');
     }
-    const args = resolveArgs({
-      ...this.#options,
-      sessionId: this.#options.sessionId || this.#resumeId || undefined,
-    });
+    const sessionId = this.#options.sessionId || this.#resumeId || undefined;
+    const args = [...resolveArgs({ ...this.#options, sessionId }), '--extension', PREAMBLE_EXTENSION];
     const client = new RpcClient({
       cliPath: piInfo.cliEntry,
       cwd: this.#options.cwd,
-      env: this.#options.env,
+      env: {
+        ...this.#options.env,
+        PI_GUI_PREAMBLE_FILE: path.join(guiDir(), 'PREAMBLE.md'),
+        PI_GUI_PI_ROOT: piInfo.packageRoot,
+        PI_GUI_SESSION_NEW: sessionId ? '0' : '1',
+      },
       provider: this.#options.provider,
       model: this.#options.model,
       // 重建时用恢复点接回原会话；#discardClient 只清当前 id，不动恢复点
@@ -602,7 +667,9 @@ export class PiSession {
     const ev = mapEvent(raw);
     if (!ev) return;
     if (ev.kind === 'run_start') this.#setState(SessionState.STREAMING);
+    if (ev.kind === 'queue') this.#queue = { steering: ev.steering, followUp: ev.followUp };
     if (ev.kind === 'settled') {
+      this.#queue = { steering: [], followUp: [] };
       this.#setState(SessionState.READY);
       // 不清 pendingUi：扩展命令的对话框可能跨过 settled 仍在等人回答
       this.#settleAll();
@@ -630,63 +697,62 @@ export class PiSession {
       resolveFn = resolve;
       rejectFn = reject;
     });
-    const waiter = { promise, resolveFn, rejectFn, done: false, ms, timer: null };
+    const waiter = {
+      promise,
+      resolveFn,
+      rejectFn,
+      done: false,
+      paused: false,
+      warned: false,
+      ms,
+      timer: null,
+    };
     this.#settleWaiters.push(waiter);
-    waiter.timer = setTimeout(() => {
-      this.#settle(
-        waiter,
-        new BridgeError(
-          ErrorCode.TIMEOUT,
-          `超过 ${Math.round(ms / 1000)} 秒没有任何事件，pi 可能仍在后台执行（可中断）`,
-        ),
-      );
-    }, ms);
+    this.#armWaitTimer(waiter);
     promise.catch(() => {});
     return waiter;
   }
 
-  // 扩展弹出对话框时，等的是人，不该被 prompt 超时打断
+  // 静默到点只提示不判死：pi 可能正跑长工具，进程退出由存活探测收尾
+  #armWaitTimer(waiter) {
+    if (waiter.done || waiter.paused) return;
+    const ms = waiter.ms ?? this.#options.promptTimeoutMs ?? 300000;
+    waiter.timer = setTimeout(() => {
+      waiter.timer = null;
+      this.#checkAlive();
+      if (waiter.done) return;
+      if (!waiter.warned) {
+        waiter.warned = true;
+        this.#emit({ kind: 'stalled', ms, raw: { type: 'stalled', ms } });
+      }
+      this.#armWaitTimer(waiter);
+    }, ms);
+  }
+
+  // 扩展弹出对话框时，等的是人，不该被静默计时打断
   #pauseSettleTimers() {
     for (const waiter of this.#settleWaiters) {
-      if (waiter.timer) {
-        clearTimeout(waiter.timer);
-        waiter.timer = null;
-      }
+      waiter.paused = true;
+      clearTimeout(waiter.timer);
+      waiter.timer = null;
     }
   }
 
   #resumeSettleTimers() {
     for (const waiter of this.#settleWaiters) {
-      if (waiter.done || waiter.timer) continue;
-      const ms = waiter.ms ?? this.#options.promptTimeoutMs ?? 300000;
-      waiter.timer = setTimeout(() => {
-        this.#settle(
-          waiter,
-          new BridgeError(
-            ErrorCode.TIMEOUT,
-            `超过 ${Math.round(ms / 1000)} 秒没有任何事件，pi 可能仍在后台执行（可中断）`,
-          ),
-        );
-      }, ms);
+      waiter.paused = false;
+      waiter.warned = false;
+      this.#armWaitTimer(waiter);
     }
   }
 
-  // 心跳：每收到事件就把等待计时推后，长任务不因总时长被判死
+  // 心跳：每收到事件就把静默计时推后并允许再次提醒
   #touchWaiters() {
     for (const waiter of this.#settleWaiters) {
-      // timer 为空表示计时被对话框暂停，此时不重新开表
-      if (waiter.done || !waiter.timer) continue;
+      if (waiter.done || waiter.paused) continue;
+      waiter.warned = false;
       clearTimeout(waiter.timer);
-      const ms = waiter.ms ?? this.#options.promptTimeoutMs ?? 300000;
-      waiter.timer = setTimeout(() => {
-        this.#settle(
-          waiter,
-          new BridgeError(
-            ErrorCode.TIMEOUT,
-            `超过 ${Math.round(ms / 1000)} 秒没有任何事件，pi 可能仍在后台执行（可中断）`,
-          ),
-        );
-      }, ms);
+      this.#armWaitTimer(waiter);
     }
   }
 
@@ -716,6 +782,7 @@ export class PiSession {
     this.#sessionFile = null;
     this.#uiState.clear();
     this.#pendingUi.clear();
+    this.#queue = { steering: [], followUp: [] };
     this.#setState(SessionState.IDLE);
     this.#settleAll(new BridgeError(ErrorCode.PROCESS_EXITED, 'pi 进程已退出，会话已重置'));
     if (wasConnected) this.#emit({ kind: 'crashed', reason });

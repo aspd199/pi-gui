@@ -14,6 +14,7 @@ import {
   Refresh,
   Search,
   Sort,
+  Spinner,
 } from './icons.tsx';
 
 export interface Project {
@@ -112,8 +113,11 @@ function readSort(): Sort {
   return sort;
 }
 
+const EMPTY_RUNNING: ReadonlySet<string> = new Set();
+
 export function SessionList({
   sessions,
+  runningIds = EMPTY_RUNNING,
   projects,
   currentId,
   currentCwd,
@@ -130,6 +134,7 @@ export function SessionList({
   onOpenSettings,
 }: {
   sessions: SessionSummary[];
+  runningIds?: ReadonlySet<string>;
   projects: Project[];
   currentId: string | null;
   currentCwd: string | null;
@@ -460,6 +465,7 @@ export function SessionList({
               {open &&
                 group.sessions.map((session) => {
                   const editing = renaming !== null && renaming.id === session.id;
+                  const running = runningIds.has(session.id);
                   return (
                     <div
                       key={session.id}
@@ -509,7 +515,18 @@ export function SessionList({
                       ) : (
                         <span className="session-title">{sessionTitle(session)}</span>
                       )}
-                      <span className="session-age">{when(session.modified)}</span>
+                      {running ? (
+                        <span
+                          className="session-running"
+                          role="status"
+                          aria-label="会话正在运行"
+                          title="会话正在运行"
+                        >
+                          <Spinner size={13} />
+                        </span>
+                      ) : (
+                        <span className="session-age">{when(session.modified)}</span>
+                      )}
                       <button
                         type="button"
                         className="session-more"

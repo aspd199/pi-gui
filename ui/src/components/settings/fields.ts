@@ -79,6 +79,7 @@ export const SECTION_FIELDS = {
 } as const satisfies Record<string, readonly FieldPath[]>;
 
 export const NAV_SECTIONS = [
+  { key: 'system', label: '系统' },
   { key: 'model', label: '模型与工具' },
   { key: 'context', label: '上下文' },
   { key: 'network', label: '连接与安全' },

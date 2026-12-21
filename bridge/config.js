@@ -346,9 +346,8 @@ async function pruneBackups(name) {
   await Promise.all(extra.map((file) => fsp.rm(path.join(backupDir(), file), { force: true })));
 }
 
-async function backupFile(filePath) {
-  const name = path.basename(filePath);
-  if (!BACKUPABLE.has(name) || !fs.existsSync(filePath)) return null;
+async function backupFile(filePath, name = path.basename(filePath)) {
+  if (!fs.existsSync(filePath)) return null;
   await fsp.mkdir(backupDir(), { recursive: true });
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
   const target = path.join(backupDir(), `${name}.${stamp}.bak`);
@@ -510,7 +509,7 @@ export async function writeConfig({ scope = 'global', file = 'settings', cwd, pa
     const trailingNewline = current.exists ? /\n$/.test(current.text ?? '') : true;
     const text = serialize(next, current.indentation, trailingNewline);
 
-    const backup = await backupFile(target);
+    const backup = BACKUPABLE.has(path.basename(target)) ? await backupFile(target) : null;
     await atomicWrite(target, text, originalMode(target));
 
     const verify = readFileInfo(target);
@@ -519,6 +518,186 @@ export async function writeConfig({ scope = 'global', file = 'settings', cwd, pa
       throw new BridgeError(ErrorCode.BAD_STATE, `写入后校验失败，已回滚：${verify.error}`);
     }
 
+    return { ok: true, path: target, sha256: verify.sha256, backup };
+  });
+}
+
+/**
+ * 系统提示文本文件（PREAMBLE.md / 上下文 AGENTS 文件）：读取与带乐观锁的写入。
+ * 与 settings.json 共用同一把写锁和备份目录；AGENTS 目标按 pi 的发现规则选取。
+ */
+
+// pi 在单个目录内按此顺序取首个存在的文件作为上下文文件
+const CONTEXT_FILE_NAMES = ['AGENTS.override.md', 'AGENTS.md', 'AGENTS.MD', 'CLAUDE.md', 'CLAUDE.MD'];
+
+/** 目录里 pi 实际会加载的上下文文件；一个都不存在时指向待创建的 AGENTS.md */
+function contextFileTarget(dir) {
+  for (const name of CONTEXT_FILE_NAMES) {
+    const candidate = path.join(dir, name);
+    try {
+      if (fs.statSync(candidate).isFile()) return candidate;
+    } catch {
+      // 候选不存在则检查下一个
+    }
+  }
+  return path.join(dir, 'AGENTS.md');
+}
+
+function sameDir(a, b) {
+  return path.relative(path.resolve(a), path.resolve(b)) === '';
+}
+
+function isAncestorDir(ancestor, dir) {
+  const rel = path.relative(path.resolve(ancestor), path.resolve(dir));
+  return Boolean(rel) && !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+
+/** cwd 的各级上级目录，由近到远，含盘符/文件系统根 */
+function ancestorDirs(cwd) {
+  const resolved = path.resolve(cwd);
+  const dirs = [];
+  let current = path.dirname(resolved);
+  while (current !== resolved) {
+    dirs.push(current);
+    const parent = path.dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+  return dirs;
+}
+
+function readAgentsEntry(scope, dir) {
+  return { scope, dir, file: readTextInfo(contextFileTarget(dir)) };
+}
+
+function readTextInfo(filePath) {
+  const info = {
+    path: filePath,
+    exists: false,
+    text: null,
+    sha256: null,
+    size: 0,
+    mtimeMs: 0,
+    error: null,
+  };
+  let raw;
+  try {
+    raw = fs.readFileSync(filePath, 'utf8');
+  } catch (err) {
+    if (err.code !== 'ENOENT') info.error = err.message;
+    return info;
+  }
+  info.exists = true;
+  info.size = Buffer.byteLength(raw);
+  const text = raw.replace(/^\uFEFF/, '');
+  info.text = text;
+  info.sha256 = hashText(text);
+  try {
+    info.mtimeMs = fs.statSync(filePath).mtimeMs;
+  } catch {
+    info.mtimeMs = 0;
+  }
+  return info;
+}
+
+/**
+ * @param {{ cwd?: string | null }} [params]
+ * @returns {Promise<import('./contract.js').SystemFilesSnapshot>}
+ */
+export async function readSystemFiles({ cwd } = {}) {
+  const pi = await loadInternals();
+  const resolvedCwd = cwd ? path.resolve(cwd) : null;
+  const agents = [readAgentsEntry('global', pi.config.getAgentDir())];
+  if (resolvedCwd) {
+    agents.push(readAgentsEntry('project', resolvedCwd));
+    for (const dir of ancestorDirs(resolvedCwd)) {
+      // 上级目录只在已有上下文文件时列出，不在用户没放过的目录里新建
+      const target = contextFileTarget(dir);
+      if (fs.existsSync(target)) agents.push(readAgentsEntry('ancestor', dir));
+    }
+  }
+  return {
+    preamble: readTextInfo(path.join(guiRoot(), 'PREAMBLE.md')),
+    agents,
+  };
+}
+
+/**
+ * 解析要写入的 AGENTS 目标并做目录归属校验。
+ * @returns {{ target: string, backupName: string }}
+ */
+function resolveAgentsTarget(pi, { scope, dir, cwd }) {
+  if (typeof dir !== 'string' || !dir) {
+    throw new BridgeError(ErrorCode.BAD_STATE, '缺少 AGENTS 所在目录');
+  }
+  const resolvedDir = path.resolve(dir);
+  if (scope === 'global') {
+    if (!sameDir(resolvedDir, pi.config.getAgentDir())) {
+      throw new BridgeError(ErrorCode.BAD_STATE, '用户级 AGENTS 必须位于 pi 的 agent 目录');
+    }
+  } else if (scope === 'project') {
+    if (!sameDir(resolvedDir, requireCwd(cwd))) {
+      throw new BridgeError(ErrorCode.BAD_STATE, '项目级 AGENTS 必须位于当前工作目录');
+    }
+  } else if (scope === 'ancestor') {
+    if (!isAncestorDir(resolvedDir, requireCwd(cwd))) {
+      throw new BridgeError(ErrorCode.BAD_STATE, '只能编辑当前工作目录的上级目录');
+    }
+    const existing = contextFileTarget(resolvedDir);
+    if (!fs.existsSync(existing)) {
+      throw new BridgeError(ErrorCode.BAD_STATE, `上级目录中没有上下文文件：${resolvedDir}`);
+    }
+  } else {
+    throw new BridgeError(ErrorCode.BAD_STATE, `不支持的 AGENTS 作用域：${String(scope)}`);
+  }
+  const target = contextFileTarget(resolvedDir);
+  const dirKey = hashText(resolvedDir).slice(0, 10);
+  return { target, backupName: `agents-${scope}-${dirKey}.md` };
+}
+
+/**
+ * 写入系统提示文本文件。base 为读取时下发的 sha256，用于乐观锁冲突检测。
+ * 失败或冲突检查失败时抛 BridgeError，不改变原文件。
+ * @param {{ file: import('./contract.js').SystemFileName, scope?: import('./contract.js').SystemAgentsScope, dir?: string, text: string, base?: string | null, cwd?: string | null }} params
+ * @returns {Promise<import('./contract.js').ConfigWriteResult>}
+ */
+export async function writeSystemFile({ file, scope, dir, text, base, cwd }) {
+  if (typeof text !== 'string') {
+    throw new BridgeError(ErrorCode.BAD_STATE, '文件内容必须是字符串');
+  }
+  const pi = await loadInternals();
+  let target;
+  let backupName;
+  if (file === 'preamble') {
+    target = path.join(guiRoot(), 'PREAMBLE.md');
+    backupName = 'preamble.md';
+  } else if (file === 'agents') {
+    ({ target, backupName } = resolveAgentsTarget(pi, { scope, dir, cwd }));
+  } else {
+    throw new BridgeError(ErrorCode.BAD_STATE, `不支持的系统文件：${String(file)}`);
+  }
+  return withLock(async () => {
+    const current = readTextInfo(target);
+    if (current.error) {
+      throw new BridgeError(ErrorCode.BAD_STATE, `${path.basename(target)} 无法读取：${current.error}`);
+    }
+    const expected = base === undefined ? current.sha256 : base;
+    if ((expected ?? null) !== (current.sha256 ?? null)) {
+      throw new BridgeError(
+        ErrorCode.CONFLICT,
+        `${path.basename(target)} 已被其他程序修改，请重新加载后再保存`,
+      );
+    }
+    const backup = await backupFile(target, backupName);
+    await atomicWrite(target, text, originalMode(target));
+    const verify = readTextInfo(target);
+    if (verify.error || verify.sha256 !== hashText(text)) {
+      if (backup) await fsp.copyFile(backup, target);
+      throw new BridgeError(
+        ErrorCode.BAD_STATE,
+        `写入后校验失败，已回滚：${verify.error ?? '内容不一致'}`,
+      );
+    }
     return { ok: true, path: target, sha256: verify.sha256, backup };
   });
 }

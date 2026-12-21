@@ -15,6 +15,7 @@ import type {
 import type { ExtensionIssue } from '../panels/SessionPanel.tsx';
 import { useFocusTrap } from '../../lib/use-focus-trap.ts';
 import { DiagnosticsSection } from './DiagnosticsSection.tsx';
+import { SystemSection } from './SystemSection.tsx';
 import {
   AdvancedSection,
   ContextSection,
@@ -282,7 +283,9 @@ export function SettingsDialog({
                 </button>
               </div>
             )}
-            {section === 'diagnostics' ? (
+            {section === 'system' ? (
+              <SystemSection client={client} cwd={cwd} onSaved={(label) => flash(`${label}已保存`)} />
+            ) : section === 'diagnostics' ? (
               snapshot ? (
                 <DiagnosticsSection
                   snapshot={snapshot}

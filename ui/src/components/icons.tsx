@@ -150,6 +150,12 @@ export const Stop = (props: Props) => (
   </Glyph>
 );
 
+export const Spinner = (props: Props) => (
+  <Glyph {...props}>
+    <path d="M21 12a9 9 0 1 1-6.22-8.56" />
+  </Glyph>
+);
+
 export const ChevronRight = (props: Props) => (
   <Glyph {...props}>
     <path d="M9 5l7 7-7 7" />

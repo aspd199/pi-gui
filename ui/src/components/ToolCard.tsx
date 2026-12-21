@@ -3,20 +3,25 @@ import type { Block } from '../state/store.ts';
 
 type ToolBlock = Extract<Block, { kind: 'tool' }>;
 
-function previewArgs(args: unknown): string {
+function formatArgs(args: unknown): string {
   if (args == null) return '';
   if (typeof args === 'string') return args;
   try {
-    const text = JSON.stringify(args);
-    return text.length > 120 ? text.slice(0, 120) + '…' : text;
+    return JSON.stringify(args, null, 2);
   } catch {
-    return '';
+    return String(args);
   }
+}
+
+function previewArgs(args: unknown): string {
+  const text = formatArgs(args).replace(/\s+/g, ' ').trim();
+  return text.length > 120 ? text.slice(0, 120) + '…' : text;
 }
 
 export function ToolCard({ block }: { block: ToolBlock }) {
   const [open, setOpen] = useState(block.isError);
   const running = block.status === 'running';
+  const input = formatArgs(block.args);
 
   return (
     <div className={'tool' + (block.isError ? ' tool-error' : '') + (running ? ' tool-running' : '')}>
@@ -28,7 +33,22 @@ export function ToolCard({ block }: { block: ToolBlock }) {
           {running ? '运行中' : block.durationMs != null ? `${(block.durationMs / 1000).toFixed(1)}s` : '完成'}
         </span>
       </button>
-      {open && block.output && <pre className="tool-output">{block.output}</pre>}
+      {open && (input || block.output) && (
+        <div className="tool-detail">
+          {input && (
+            <section className="tool-section">
+              <div className="tool-section-label">调用参数</div>
+              <pre className="tool-input">{input}</pre>
+            </section>
+          )}
+          {block.output && (
+            <section className="tool-section">
+              <div className="tool-section-label">返回内容</div>
+              <pre className="tool-output">{block.output}</pre>
+            </section>
+          )}
+        </div>
+      )}
     </div>
   );
 }

@@ -3,7 +3,7 @@ import { searchFiles } from './files.js';
 import { listSessions, renameSession, deleteSession, assertExportPath } from './sessions.js';
 import { readHistoryPage } from './session-history.js';
 import { checkForUpdate } from './update-check.js';
-import { readConfig, writeConfig, revealConfig } from './config.js';
+import { readConfig, writeConfig, revealConfig, readSystemFiles, writeSystemFile } from './config.js';
 import { writeGuiConfig } from './gui-config.js';
 import { Method } from './contract.js';
 
@@ -42,6 +42,7 @@ export function createDispatcher(manager, { onEvent, piVersion, onGuiConfigChang
           key: session.key,
           sessionId: session.sessionId,
           state: session.state,
+          queue: session.queue,
           startup: session.startup ?? null,
         });
       }
@@ -62,6 +63,7 @@ export function createDispatcher(manager, { onEvent, piVersion, onGuiConfigChang
         return response(id, {
           state: session.state,
           sessionId: session.sessionId,
+          queue: session.queue,
           ui: session.uiState,
           pendingUi: session.pendingUi,
         });
@@ -205,6 +207,20 @@ export function createDispatcher(manager, { onEvent, piVersion, onGuiConfigChang
         );
       case Method.CONFIG_REVEAL:
         return response(id, await revealConfig({ target: params.target, cwd: params.cwd }));
+      case Method.SYSTEM_READ:
+        return response(id, await readSystemFiles({ cwd: params.cwd }));
+      case Method.SYSTEM_WRITE:
+        return response(
+          id,
+          await writeSystemFile({
+            file: params.file,
+            scope: params.scope,
+            dir: params.dir,
+            text: params.text,
+            base: params.base,
+            cwd: params.cwd,
+          }),
+        );
       case Method.GUI_CONFIG_WRITE: {
         const result = await writeGuiConfig(params.patch);
         onGuiConfigChanged?.();

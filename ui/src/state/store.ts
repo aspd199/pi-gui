@@ -41,6 +41,21 @@ export interface RetryState {
   errorMessage: string;
 }
 
+// 运行中通过引导 / 排队提交、但 pi 尚未送达的消息
+export interface PromptQueue {
+  steering: string[];
+  followUp: string[];
+}
+
+const emptyQueue = (): PromptQueue => ({ steering: [], followUp: [] });
+
+function queueFrom(raw: any): PromptQueue {
+  return {
+    steering: Array.isArray(raw?.steering) ? raw.steering.map(String) : [],
+    followUp: Array.isArray(raw?.followUp) ? raw.followUp.map(String) : [],
+  };
+}
+
 export interface AppState {
   messages: ChatMessage[];
   streaming: boolean;
@@ -51,6 +66,7 @@ export interface AppState {
   retry: RetryState | null;
   pendingUi: UiRequest[];
   notice: { seq: number; text: string; level: string } | null;
+  queue: PromptQueue;
 }
 
 // 扩展通过 extension_ui_request 要用户回答的对话框；notice 是长文本通知的只读弹层
@@ -74,6 +90,7 @@ export const initialState: AppState = {
   retry: null,
   pendingUi: [],
   notice: null,
+  queue: emptyQueue(),
 };
 
 let messageSeq = 0;
@@ -241,9 +258,16 @@ function releaseRetrying(messages: ChatMessage[]): ChatMessage[] {
   return messages.map((m) => (m.retrying ? { ...m, retrying: false } : m));
 }
 
+// 重试已经产出新内容：清掉提示条，并丢弃被挂起的旧失败尝试
+function clearRetry(state: AppState): AppState {
+  if (!state.retry && !state.messages.some((m) => m.retrying)) return state;
+  return { ...state, retry: null, messages: state.messages.filter((m) => !m.retrying) };
+}
+
 export type AppAction =
   | { type: 'reset' }
   | { type: 'hydrate'; messages: unknown[] }
+  | { type: 'resume_streaming'; queue?: PromptQueue }
   | { type: 'prepend'; messages: unknown[] }
   | { type: 'event'; event: any }
   | { type: 'ui_answer'; id: string }
@@ -255,7 +279,21 @@ export function reducer(state: AppState, action: AppAction): AppState {
     case 'reset':
       return { ...initialState };
     case 'hydrate':
-      return { ...initialState, messages: hydrate(action.messages) };
+      // 历史补全只换消息，保留已从 OPEN 恢复的运行中状态与排队消息
+      return {
+        ...initialState,
+        messages: hydrate(action.messages),
+        streaming: state.streaming,
+        runStartedAt: state.runStartedAt,
+        queue: state.queue,
+      };
+    case 'resume_streaming': {
+      const next = state.streaming
+        ? state
+        : { ...state, streaming: true, runStartedAt: state.runStartedAt ?? Date.now() };
+      if (!action.queue) return next;
+      return { ...next, queue: queueFrom(action.queue) };
+    }
     case 'prepend': {
       const older = hydrate(action.messages);
       if (older.length === 0) return state;
@@ -281,10 +319,32 @@ export function reducer(state: AppState, action: AppAction): AppState {
 }
 
 export function applyEvent(state: AppState, event: any): AppState {
+  // 不依赖 auto_retry_end 也能收尾：重试后的新消息一开始产出就说明这次重试已生效
+  if (state.retry) {
+    if (event?.kind === 'text' || event?.kind === 'thinking' || event?.kind === 'tool_start') {
+      state = clearRetry(state);
+    } else if (event?.kind === 'message_start' && event.role === 'assistant') {
+      state = clearRetry(state);
+    } else if (event?.kind === 'message_end') {
+      const rawMessage = event.message ?? event.raw?.message;
+      if (rawMessage?.role === 'assistant' && rawMessage?.stopReason !== 'error') state = clearRetry(state);
+    }
+  }
   switch (event?.kind) {
     case 'run_start':
       // 新一轮开始意味着上一轮遗留的对话框已经作废
       return { ...state, streaming: true, runStartedAt: Date.now(), error: null, pendingUi: [] };
+
+    case 'queue':
+      return { ...state, queue: queueFrom(event) };
+
+    case 'message_start': {
+      if (event.role !== 'assistant') return state;
+      // 新一轮助手消息开始：上一轮消息到此为止，后续增量另起一条，避免被下一轮的规范消息覆盖
+      const last = state.messages[state.messages.length - 1];
+      if (!last?.streaming) return state;
+      return { ...state, messages: [...state.messages.slice(0, -1), { ...last, streaming: false }] };
+    }
 
     case 'text':
       return { ...state, messages: withLive(state.messages, (m) => appendDelta(m, 'text', event.delta ?? '')) };
@@ -322,10 +382,10 @@ export function applyEvent(state: AppState, event: any): AppState {
       };
 
     case 'run_end': {
-      // agent_end 只用来收口本轮；willRetry 时后面还有一轮，状态不动
+      // agent_end 只收口消息；本轮真正结束以 settled 为准（两者之间可能还有压缩等收尾工作）
       if (event.willRetry) return state;
       const messages = state.messages.map((m) => (m.streaming ? { ...m, streaming: false } : m));
-      return { ...state, messages, streaming: false, runStartedAt: null };
+      return { ...state, messages };
     }
 
     case 'retry_start': {
@@ -334,8 +394,8 @@ export function applyEvent(state: AppState, event: any): AppState {
       const lastIndex = messages.length - 1;
       const last = messages[lastIndex];
       const pending =
-        last && last.role === 'assistant' && !last.streaming && last.stopReason === 'error'
-          ? [...messages.slice(0, lastIndex), { ...last, retrying: true }]
+        last && last.role === 'assistant' && last.stopReason === 'error'
+          ? [...messages.slice(0, lastIndex), { ...last, streaming: false, retrying: true }]
           : messages;
       return {
         ...state,
@@ -411,7 +471,20 @@ export function applyEvent(state: AppState, event: any): AppState {
         (m) => !(m.role === 'assistant' && m.blocks.length === 0 && !m.errorMessage),
       );
       // 注意：不在这里清 pendingUi，扩展命令的对话框可能跨过 settled 仍在等待回答
-      return { ...state, messages, streaming: false, runStartedAt: null, retry: null };
+      return { ...state, messages, streaming: false, runStartedAt: null, retry: null, queue: emptyQueue() };
+    }
+
+    case 'stalled': {
+      // 静默超时只提醒不结束本轮：会话可能正在跑长工具，停止按钮与 streaming 状态都要保留
+      const seconds = Math.round(Number(event.ms ?? 0) / 1000);
+      return {
+        ...state,
+        notice: {
+          seq: (state.notice?.seq ?? 0) + 1,
+          text: `超过 ${seconds} 秒没有任何事件，pi 可能仍在后台执行（可中断）`,
+          level: 'warning',
+        },
+      };
     }
 
     case 'crashed': {
@@ -425,6 +498,7 @@ export function applyEvent(state: AppState, event: any): AppState {
         runStartedAt: null,
         retry: null,
         pendingUi: [],
+        queue: emptyQueue(),
         error: String(event.reason ?? 'pi 进程已退出'),
       };
     }

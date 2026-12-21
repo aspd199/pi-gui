@@ -32,6 +32,8 @@ export const Method = Object.freeze({
   CONFIG_WRITE: 'config_write',
   CONFIG_REVEAL: 'config_reveal',
   GUI_CONFIG_WRITE: 'gui_config_write',
+  SYSTEM_READ: 'system_read',
+  SYSTEM_WRITE: 'system_write',
 });
 
 // 写类方法：桥接失联时结果未知，调用方不得自动重放
@@ -48,6 +50,7 @@ export const MUTATING_METHODS = Object.freeze([
   Method.RESPOND_UI,
   Method.CONFIG_WRITE,
   Method.GUI_CONFIG_WRITE,
+  Method.SYSTEM_WRITE,
 ]);
 
 /**
@@ -144,6 +147,40 @@ export const MUTATING_METHODS = Object.freeze([
  * @property {Record<string, ConfigSchemaField>} schema
  * @property {Record<string, any>} defaults
  * @property {ConfigResources} resources
+ */
+
+/**
+ * @typedef {'preamble' | 'agents'} SystemFileName
+ */
+
+/**
+ * @typedef {'global' | 'project' | 'ancestor'} SystemAgentsScope
+ */
+
+/**
+ * 系统提示文本文件（PREAMBLE.md / AGENTS.md 等上下文文件）
+ * @typedef {Object} SystemFileInfo
+ * @property {string} path
+ * @property {boolean} exists
+ * @property {string | null} text
+ * @property {string | null} sha256
+ * @property {number} size
+ * @property {number} mtimeMs
+ * @property {string | null} error
+ */
+
+/**
+ * pi 会加载的一个 AGENTS 上下文文件；dir 为所属目录，path 为按优先级选中的实际文件
+ * @typedef {Object} SystemAgentsFile
+ * @property {SystemAgentsScope} scope
+ * @property {string} dir
+ * @property {SystemFileInfo} file
+ */
+
+/**
+ * @typedef {Object} SystemFilesSnapshot
+ * @property {SystemFileInfo} preamble
+ * @property {SystemAgentsFile[]} agents 用户级 → 当前目录 → 上级目录（由近到远）
  */
 
 /**

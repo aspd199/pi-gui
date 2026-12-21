@@ -20,11 +20,11 @@ function BlockView({ block, streaming }: { block: Block; streaming: boolean }) {
   return <ToolCard block={block} />;
 }
 
-export function MessageItem({ message }: { message: ChatMessage }) {
+export function MessageItem({ message, hideMeta = false }: { message: ChatMessage; hideMeta?: boolean }) {
   // 用户输入按原文显示：走 Markdown 会把 d:\_temp 里的 \_ 当转义吃掉反斜杠
   if (message.role === 'user') {
     return (
-      <article className="msg msg-user">
+      <article className="msg msg-user" data-msg-id={message.id}>
         <div className="msg-bubble">
           {message.blocks.map((block, index) => {
             const key = `${message.id}-${index}`;
@@ -64,7 +64,7 @@ export function MessageItem({ message }: { message: ChatMessage }) {
   );
 
   return (
-    <article className={`msg msg-${message.role}`}>
+    <article className={`msg msg-${message.role}`} data-msg-id={message.id}>
       <div className="msg-content">
         {blocks}
         {message.errorMessage && (
@@ -75,7 +75,7 @@ export function MessageItem({ message }: { message: ChatMessage }) {
         )}
         {message.streaming && <span className="caret" />}
       </div>
-      {meta}
+      {!hideMeta && meta}
     </article>
   );
 }

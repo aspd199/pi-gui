@@ -1,9 +1,44 @@
+import { createReadStream } from 'node:fs';
 import fsp from 'node:fs/promises';
+import readline from 'node:readline';
+import { projectEditedMessage } from './context.js';
 import { sessionFileOf } from './sessions.js';
 
 const CHUNK = 64 * 1024;
 const DEFAULT_LIMIT = 60;
 const ROLES = new Set(['user', 'assistant', 'toolResult']);
+const editCache = new Map();
+
+// 历史页从文件尾部按行读，context_edit 可能落在更早位置，先单独收集再按 targetId 投影
+async function readContextEdits(file) {
+  const stat = await fsp.stat(file);
+  const cached = editCache.get(file);
+  if (cached && cached.size === stat.size && cached.mtimeMs === stat.mtimeMs) return cached.edits;
+  const edits = new Map();
+  const rl = readline.createInterface({
+    input: createReadStream(file, { encoding: 'utf8' }),
+    crlfDelay: Infinity,
+  });
+  try {
+    for await (const line of rl) {
+      if (!line.includes('"context_edit"')) continue;
+      let value;
+      try {
+        value = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (value?.type === 'context_edit' && typeof value.targetId === 'string') {
+        edits.set(value.targetId, value);
+      }
+    }
+  } finally {
+    rl.close();
+  }
+  if (editCache.size >= 32) editCache.clear();
+  editCache.set(file, { size: stat.size, mtimeMs: stat.mtimeMs, edits });
+  return edits;
+}
 
 function parseLine(bytes) {
   if (!bytes.length) return null;
@@ -63,13 +98,16 @@ async function linesBefore(file, before, need) {
 export async function readHistoryPage({ path: target, before, limit = DEFAULT_LIMIT } = {}) {
   const file = sessionFileOf(target);
   const max = Math.max(1, Math.min(Number(limit) || DEFAULT_LIMIT, 500));
-  const lines = await linesBefore(file, before, max);
+  const [lines, edits] = await Promise.all([linesBefore(file, before, max), readContextEdits(file)]);
   const entries = [];
   for (const line of lines) {
     const value = parseLine(line.bytes);
     const message = value?.type === 'message' ? value.message : null;
     if (!message || typeof message !== 'object' || !ROLES.has(message.role)) continue;
-    entries.push({ start: line.start, message });
+    const projected =
+      typeof value.id === 'string' ? projectEditedMessage(message, edits.get(value.id)) : message;
+    if (!projected) continue;
+    entries.push({ start: line.start, message: projected });
   }
   if (entries.length === 0) return { messages: [], before: 0, hasMore: false };
 

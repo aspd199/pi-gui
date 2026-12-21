@@ -69,18 +69,19 @@ export function MenuSelect({
   }, [items, query]);
 
   const current = items.find((item) => item.id === value);
+  const shown = current?.label ?? label;
 
   return (
     <div className="selector" ref={rootRef}>
       <button
         type="button"
         className={'selector-trigger' + (open ? ' is-open' : '')}
-        title={title}
+        title={current ? shown : title}
         aria-haspopup="listbox"
         aria-expanded={open}
         onClick={() => setOpen((value) => !value)}
       >
-        <span className="selector-label">{current?.label ?? label}</span>
+        <span className="selector-label">{shown}</span>
         <ChevronDown size={12} />
       </button>
 
@@ -108,6 +109,7 @@ export function MenuSelect({
                     aria-selected={item.id === value}
                     key={item.id}
                     className={'selector-item' + (item.id === value ? ' is-active' : '')}
+                    title={item.hint ? `${item.label} · ${item.hint}` : item.label}
                     onClick={() => {
                       onSelect(item.id);
                       setOpen(false);

@@ -14,6 +14,7 @@ export default defineConfig({
     outDir: 'dist',
     emptyOutDir: true,
     target: 'chrome110',
+    chunkSizeWarningLimit: 800,
     sourcemap: false,
   },
 });
