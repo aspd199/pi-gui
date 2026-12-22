@@ -6,7 +6,9 @@ import { sessionFileOf } from './sessions.js';
 
 const CHUNK = 64 * 1024;
 const DEFAULT_LIMIT = 60;
-const ROLES = new Set(['user', 'assistant', 'toolResult']);
+const ROLES = new Set(['user', 'assistant', 'toolResult', 'bashExecution']);
+// 每个组从一条用户提问、助手回复或 bash 命令开始；同轮工具结果挂在组内
+const GROUP_STARTS = new Set(['user', 'assistant', 'bashExecution']);
 const editCache = new Map();
 
 // 历史页从文件尾部按行读，context_edit 可能落在更早位置，先单独收集再按 targetId 投影
@@ -114,7 +116,7 @@ export async function readHistoryPage({ path: target, before, limit = DEFAULT_LI
   const groups = [];
   let tail = null;
   for (const entry of entries) {
-    if (!tail || entry.message.role === 'user' || entry.message.role === 'assistant') {
+    if (!tail || GROUP_STARTS.has(entry.message.role)) {
       tail = [entry];
       groups.push(tail);
     } else {

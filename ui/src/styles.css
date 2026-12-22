@@ -372,6 +372,205 @@ textarea {
   font-size: 13px;
 }
 
+.sidebar-panes {
+  display: flex;
+  min-height: 0;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.sidebar-panes > .session-list {
+  min-height: 96px;
+}
+
+.sidebar-panes.is-splitting {
+  cursor: row-resize;
+  user-select: none;
+}
+
+.sidebar-split-handle {
+  position: relative;
+  z-index: 5;
+  flex: 0 0 1px;
+  background: var(--ui-border-subtle);
+  cursor: row-resize;
+  touch-action: none;
+}
+
+.sidebar-split-handle::before {
+  position: absolute;
+  top: -2px;
+  right: 0;
+  bottom: -2px;
+  left: 0;
+  content: "";
+}
+
+.sidebar-split-handle::after {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  background: transparent;
+  content: "";
+  transition: background var(--ui-duration-fast) var(--ui-ease-standard);
+}
+
+.sidebar-split-handle:hover::after,
+.sidebar-panes.is-splitting .sidebar-split-handle::after {
+  background: var(--ui-border-focus);
+}
+
+.project-pane {
+  display: flex;
+  min-height: 0;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.project-pane:not(.is-collapsed) {
+  min-height: 120px;
+}
+
+.project-pane-head {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  height: 34px;
+  padding: 0 6px 0 8px;
+  border-bottom: 1px solid var(--ui-border-subtle);
+}
+
+.project-pane.is-collapsed .project-pane-head {
+  border-bottom: 0;
+}
+
+.project-pane-title {
+  display: flex;
+  min-width: 0;
+  flex: 1 1 auto;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 4px;
+  border: 0;
+  border-radius: var(--ui-radius-md);
+  background: transparent;
+  color: var(--ui-text);
+  font-size: 12.5px;
+  font-weight: 500;
+  text-align: left;
+}
+
+.project-pane-title:hover {
+  background: var(--ui-surface-hover);
+}
+
+.project-pane-title svg {
+  flex: 0 0 auto;
+  color: var(--ui-text-muted);
+}
+
+.project-pane-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.project-tree {
+  min-height: 0;
+  flex: 1 1 auto;
+  padding: 4px 6px 8px;
+  overflow: auto;
+}
+
+.project-row {
+  display: flex;
+  width: 100%;
+  min-height: 24px;
+  align-items: center;
+  gap: 4px;
+  padding-top: 2px;
+  padding-right: 6px;
+  padding-bottom: 2px;
+  border: 0;
+  border-radius: var(--ui-radius-md);
+  background: transparent;
+  color: var(--ui-text);
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.project-row:hover {
+  background: var(--ui-surface-hover);
+}
+
+.project-row.is-selected {
+  background: var(--ui-surface-selected);
+  color: var(--ui-text-strong);
+}
+
+.project-row svg {
+  flex: 0 0 auto;
+  color: var(--ui-text-muted);
+}
+
+.project-row.is-hidden {
+  opacity: 0.55;
+}
+
+.project-row.is-editing {
+  background: var(--ui-surface-hover);
+  cursor: default;
+}
+
+.project-row-input {
+  flex: 1 1 0;
+  width: auto;
+  min-width: 0;
+  padding: 1px 5px;
+  border: 1px solid var(--ui-border-focus);
+  border-radius: var(--ui-radius-sm);
+  background: var(--ui-surface-raised);
+  color: var(--ui-text-strong);
+  font: inherit;
+  font-size: 12.5px;
+  outline: none;
+}
+
+.project-row-gap {
+  flex: 0 0 12px;
+}
+
+.project-row-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.project-tree-state {
+  display: block;
+  width: 100%;
+  margin: 0;
+  padding: 5px 6px;
+  border: 0;
+  background: transparent;
+  color: var(--ui-text-muted);
+  font-size: 12px;
+  text-align: left;
+}
+
+.project-tree-state.is-error {
+  color: var(--ui-error-fg);
+  cursor: pointer;
+}
+
 .session-group + .session-group {
   margin-top: 6px;
 }
@@ -540,7 +739,7 @@ textarea {
 
 /* ---------- 会话操作菜单 ---------- */
 
-.session-menu {
+.menu-popup {
   position: fixed;
   z-index: 60;
   padding: 4px;
@@ -551,7 +750,7 @@ textarea {
   color: var(--ui-text);
 }
 
-.session-menu-item {
+.menu-popup-item {
   display: block;
   width: 100%;
   padding: 6px 9px;
@@ -564,19 +763,19 @@ textarea {
   white-space: nowrap;
 }
 
-.session-menu-item:hover {
+.menu-popup-item:hover {
   background: var(--ui-surface-hover);
 }
 
-.session-menu-item.is-danger {
+.menu-popup-item.is-danger {
   color: var(--ui-error-fg);
 }
 
-.session-menu-item.is-danger:hover {
+.menu-popup-item.is-danger:hover {
   background: var(--ui-error-bg);
 }
 
-.session-menu-sep {
+.menu-popup-sep {
   height: 1px;
   margin: 4px 6px;
   background: var(--ui-border-subtle);
@@ -621,6 +820,18 @@ textarea {
   margin: 0 0 14px;
   color: var(--ui-text-muted);
   font-size: 12px;
+}
+
+.confirm-input {
+  width: 100%;
+  margin: 0 0 12px;
+  padding: 6px 8px;
+  border: 1px solid var(--ui-border-focus);
+  border-radius: var(--ui-radius-sm);
+  background: var(--ui-surface);
+  color: var(--ui-text-strong);
+  font: 13px/1.4 var(--ui-font-mono);
+  outline: none;
 }
 
 .confirm-actions {
@@ -1569,6 +1780,109 @@ textarea {
   word-break: break-word;
 }
 
+/* ---------- bash 命令卡片 ---------- */
+
+.msg-bash .bash {
+  margin: 0;
+}
+
+.bash {
+  margin: 8px 0;
+  overflow: hidden;
+  border: 1px solid var(--ui-border-subtle);
+  border-radius: var(--ui-radius-lg);
+  background: var(--ui-surface-raised);
+}
+
+.bash.is-error {
+  border-color: var(--ui-error-border);
+}
+
+.bash.is-excluded {
+  border-style: dashed;
+}
+
+.bash-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 10px;
+  font: 12px/1.6 var(--ui-font-mono);
+}
+
+.bash.is-running .bash-head {
+  background: var(--ui-surface-subtle);
+}
+
+.bash-prefix {
+  flex: 0 0 auto;
+  color: var(--ui-accent-text);
+  font-weight: 600;
+}
+
+.bash-command {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--ui-text-strong);
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bash-flag {
+  flex: 0 0 auto;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--ui-surface-hover);
+  color: var(--ui-text-muted);
+  font-size: 10.5px;
+}
+
+.bash-meta {
+  display: inline-flex;
+  margin-left: auto;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 5px;
+  color: var(--ui-text-muted);
+  font-size: 11px;
+}
+
+.bash.is-error .bash-meta {
+  color: var(--ui-error-fg);
+}
+
+.bash-output {
+  max-height: 320px;
+  margin: 0;
+  padding: 6px 10px 8px;
+  overflow: auto;
+  border-top: 1px solid var(--ui-border-subtle);
+  background: var(--ui-surface-subtle);
+  font: 11.5px/1.6 var(--ui-font-mono);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.bash.is-excluded .bash-output {
+  color: var(--ui-text-muted);
+}
+
+.bash-error {
+  padding: 6px 10px;
+  border-top: 1px solid var(--ui-error-border);
+  background: var(--ui-error-bg);
+  color: var(--ui-error-fg);
+  font-size: 12px;
+}
+
+.bash-note {
+  padding: 5px 10px;
+  border-top: 1px solid var(--ui-border-subtle);
+  color: var(--ui-text-muted);
+  font-size: 11.5px;
+}
+
 /* ---------- 思考块 ---------- */
 
 .thinking {
@@ -1639,6 +1953,51 @@ textarea {
   background: var(--ui-code-inline-bg);
   color: var(--ui-code-inline-fg);
   font: 12px/1.5 var(--ui-font-mono);
+}
+
+.markdown code[data-file-ref],
+.markdown code[data-url-ref] {
+  color: var(--ui-accent-text);
+  text-decoration: underline dotted var(--ui-border-focus);
+  text-underline-offset: 2px;
+  cursor: default;
+}
+
+.markdown code[data-file-ref]:hover,
+.markdown code[data-url-ref]:hover {
+  background: var(--ui-surface-selected);
+  color: var(--ui-text-strong);
+  text-decoration: underline dotted;
+  text-underline-offset: 2px;
+}
+
+.file-ref-tip {
+  position: fixed;
+  z-index: 80;
+  max-width: 360px;
+  padding: 8px 10px;
+  border: 1px solid var(--ui-border);
+  border-radius: var(--ui-radius-md);
+  background: var(--ui-surface-raised);
+  box-shadow: var(--ui-shadow-raised);
+  color: var(--ui-text);
+  pointer-events: none;
+}
+
+.file-ref-tip-image {
+  display: block;
+  max-width: 340px;
+  max-height: 180px;
+  margin: 0 auto 6px;
+  border-radius: var(--ui-radius-sm);
+  background: var(--ui-surface-subtle);
+  object-fit: contain;
+}
+
+.file-ref-tip-path {
+  color: var(--ui-text-muted);
+  font: 11.5px/1.5 var(--ui-font-mono);
+  overflow-wrap: anywhere;
 }
 
 .markdown pre {
@@ -1823,6 +2182,25 @@ textarea {
   border-color: var(--ui-primary);
   background: var(--ui-surface-muted);
   box-shadow: 0 0 0 3px var(--ui-accent-soft);
+}
+
+.composer-card.is-bash,
+.composer-card.is-bash:focus-within {
+  border-color: var(--ui-accent-text);
+}
+
+.composer-card.is-bash-excluded {
+  border-style: dashed;
+}
+
+.composer-bash-hint {
+  flex: 0 0 auto;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--ui-accent-soft);
+  color: var(--ui-accent-text);
+  font: 11px/1.4 var(--ui-font-mono);
+  white-space: nowrap;
 }
 
 .composer textarea {
@@ -2694,6 +3072,11 @@ textarea {
 }
 
 .ctx-tag.is-group {
+  border: 1px solid var(--ui-border-subtle);
+  color: var(--ui-text-strong);
+}
+
+.ctx-tag.is-bashExecution {
   border: 1px solid var(--ui-border-subtle);
   color: var(--ui-text-strong);
 }

@@ -14,11 +14,26 @@ export type Block =
       isError: boolean;
       durationMs?: number;
       status: ToolStatus;
+    }
+  | {
+      kind: 'bash';
+      command: string;
+      output: string;
+      running: boolean;
+      excludeFromContext: boolean;
+      exitCode: number | null;
+      cancelled: boolean;
+      truncated: boolean;
+      fullOutputPath: string | null;
+      fullOutputError: string | null;
+      error: string | null;
     };
+
+export type BashBlock = Extract<Block, { kind: 'bash' }>;
 
 export interface ChatMessage {
   id: string;
-  role: 'user' | 'assistant' | 'toolResult';
+  role: 'user' | 'assistant' | 'toolResult' | 'bash';
   blocks: Block[];
   streaming?: boolean;
   // 用户中断 / 进程崩溃导致这一轮没跑完
@@ -130,8 +145,46 @@ export function blocksFromContent(content: unknown): Block[] {
   return blocks;
 }
 
+function bashBlock({ command, ...rest }: Partial<BashBlock> & { command: string }): BashBlock {
+  return {
+    kind: 'bash',
+    command,
+    output: '',
+    running: false,
+    excludeFromContext: false,
+    exitCode: null,
+    cancelled: false,
+    truncated: false,
+    fullOutputPath: null,
+    fullOutputError: null,
+    error: null,
+    ...rest,
+  };
+}
+
+function bashMessageFromPi(raw: any): ChatMessage {
+  return {
+    id: nextId('bash'),
+    role: 'bash',
+    timestamp: parseTimestamp(raw.timestamp),
+    blocks: [
+      bashBlock({
+        command: String(raw.command ?? ''),
+        output: typeof raw.output === 'string' ? raw.output : '',
+        excludeFromContext: Boolean(raw.excludeFromContext),
+        exitCode: typeof raw.exitCode === 'number' ? raw.exitCode : null,
+        cancelled: Boolean(raw.cancelled),
+        truncated: Boolean(raw.truncated),
+        fullOutputPath: typeof raw.fullOutputPath === 'string' ? raw.fullOutputPath : null,
+        fullOutputError: typeof raw.fullOutputError === 'string' ? raw.fullOutputError : null,
+      }),
+    ],
+  };
+}
+
 export function messageFromPi(raw: any): ChatMessage | null {
   const role = raw?.role;
+  if (role === 'bashExecution') return bashMessageFromPi(raw);
   if (role !== 'user' && role !== 'assistant' && role !== 'toolResult') return null;
   return {
     id: nextId(role),
@@ -184,6 +237,21 @@ export function hydrate(messages: unknown[]): ChatMessage[] {
   return withDurations(out);
 }
 
+function isRunningBashMessage(message: ChatMessage): boolean {
+  return message.role === 'bash' && message.blocks.some((block) => block.kind === 'bash' && block.running);
+}
+
+function findRunningBash(messages: ChatMessage[]): number {
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    if (isRunningBashMessage(messages[i])) return i;
+  }
+  return -1;
+}
+
+export function isBashRunning(messages: ChatMessage[]): boolean {
+  return findRunningBash(messages) >= 0;
+}
+
 // toolResult 是独立消息，需要回填到发起调用的那个工具块上
 export function attachToolResult(messages: ChatMessage[], raw: any): ChatMessage[] {
   const callId = raw?.toolCallId;
@@ -210,12 +278,20 @@ export function attachToolResult(messages: ChatMessage[], raw: any): ChatMessage
   return [...next, { id: nextId('toolResult'), role: 'toolResult', blocks: [{ kind: 'text', text: output }] }];
 }
 
+// 流式中的助手消息不一定在末尾：运行中执行的 bash 会插在其后
+function findStreamingAssistant(messages: ChatMessage[]): number {
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    if (messages[i].role === 'assistant' && messages[i].streaming) return i;
+  }
+  return -1;
+}
+
 function withLive(messages: ChatMessage[], update: (message: ChatMessage) => ChatMessage): ChatMessage[] {
-  const last = messages[messages.length - 1];
-  if (last && last.streaming) {
-    const head = messages.slice(0, -1);
-    head.push(update(last));
-    return head;
+  const index = findStreamingAssistant(messages);
+  if (index >= 0) {
+    const next = messages.slice();
+    next[index] = update(messages[index]);
+    return next;
   }
   return [...messages, update({ id: nextId('live'), role: 'assistant', blocks: [], streaming: true })];
 }
@@ -278,15 +354,18 @@ export function reducer(state: AppState, action: AppAction): AppState {
   switch (action.type) {
     case 'reset':
       return { ...initialState };
-    case 'hydrate':
-      // 历史补全只换消息，保留已从 OPEN 恢复的运行中状态与排队消息
+    case 'hydrate': {
+      // 历史补全只换消息，保留已从 OPEN 恢复的运行中状态与排队消息；运行中的 bash 尚未写入会话文件
+      const base = hydrate(action.messages);
+      const running = state.messages.filter(isRunningBashMessage);
       return {
         ...initialState,
-        messages: hydrate(action.messages),
+        messages: running.length > 0 ? [...base, ...running] : base,
         streaming: state.streaming,
         runStartedAt: state.runStartedAt,
         queue: state.queue,
       };
+    }
     case 'resume_streaming': {
       const next = state.streaming
         ? state
@@ -341,9 +420,11 @@ export function applyEvent(state: AppState, event: any): AppState {
     case 'message_start': {
       if (event.role !== 'assistant') return state;
       // 新一轮助手消息开始：上一轮消息到此为止，后续增量另起一条，避免被下一轮的规范消息覆盖
-      const last = state.messages[state.messages.length - 1];
-      if (!last?.streaming) return state;
-      return { ...state, messages: [...state.messages.slice(0, -1), { ...last, streaming: false }] };
+      const index = findStreamingAssistant(state.messages);
+      if (index < 0) return state;
+      const messages = state.messages.slice();
+      messages[index] = { ...messages[index], streaming: false };
+      return { ...state, messages };
     }
 
     case 'text':
@@ -430,25 +511,33 @@ export function applyEvent(state: AppState, event: any): AppState {
       const message = messageFromPi(raw);
       if (!message) return state;
 
-      const last = state.messages[state.messages.length - 1];
-      if (message.role === 'assistant' && last?.streaming) {
-        const head = state.messages.slice(0, -1);
+      const liveIndex = findStreamingAssistant(state.messages);
+      if (message.role === 'assistant' && liveIndex >= 0) {
+        const live = state.messages[liveIndex];
         // 流式增量已经铺好工具块，用规范消息覆盖正文但保留工具结果
         const merged = message.blocks.map((block) => {
           if (block.kind !== 'tool') return block;
-          const live = last.blocks.find((b) => b.kind === 'tool' && b.callId === block.callId);
-          return live && live.kind === 'tool' && live.output ? { ...block, ...live, status: live.status } : block;
+          const liveBlock = live.blocks.find((b) => b.kind === 'tool' && b.callId === block.callId);
+          return liveBlock && liveBlock.kind === 'tool' && liveBlock.output
+            ? { ...block, ...liveBlock, status: liveBlock.status }
+            : block;
         });
         // 早一轮助手消息的工具块不在本轮规范消息里，按发生顺序补回，否则最终 message_end 会把它们抹掉
         const canonicalCallIds = new Set(
           message.blocks.filter((block) => block.kind === 'tool').map((block) => block.callId),
         );
-        const carried = last.blocks.filter(
+        const carried = live.blocks.filter(
           (block) => block.kind === 'tool' && !canonicalCallIds.has(block.callId),
         );
         // 沿用 live 的 id 并保留 streaming：换 id 会让整块重挂载，光标也会闪一下断掉
-        head.push({ ...message, id: last.id, streaming: state.streaming, blocks: [...carried, ...merged] });
-        return { ...state, messages: withDurations(head) };
+        const messages = state.messages.slice();
+        messages[liveIndex] = {
+          ...message,
+          id: live.id,
+          streaming: state.streaming,
+          blocks: [...carried, ...merged],
+        };
+        return { ...state, messages: withDurations(messages) };
       }
       return { ...state, messages: withDurations([...state.messages, message]) };
     }
@@ -487,9 +576,82 @@ export function applyEvent(state: AppState, event: any): AppState {
       };
     }
 
+    case 'bash_start': {
+      // 同一会话同时只跑一条 bash；重复的开始事件不叠第二条
+      if (findRunningBash(state.messages) >= 0) return state;
+      const output = typeof event.output === 'string' ? event.output : '';
+      return {
+        ...state,
+        messages: [
+          ...state.messages,
+          {
+            id: nextId('bash'),
+            role: 'bash',
+            timestamp: Date.now(),
+            blocks: [
+              bashBlock({
+                command: String(event.command ?? ''),
+                excludeFromContext: Boolean(event.excludeFromContext),
+                output,
+                running: true,
+              }),
+            ],
+          },
+        ],
+      };
+    }
+
+    case 'bash_update': {
+      const delta = String(event.delta ?? '');
+      if (!delta) return state;
+      const index = findRunningBash(state.messages);
+      if (index < 0) return state;
+      const message = state.messages[index];
+      const blocks = message.blocks.map((block) =>
+        block.kind === 'bash' ? { ...block, output: block.output + delta } : block,
+      );
+      const messages = state.messages.slice();
+      messages[index] = { ...message, blocks };
+      return { ...state, messages };
+    }
+
+    case 'bash_end': {
+      const index = findRunningBash(state.messages);
+      if (index < 0) return state;
+      const message = state.messages[index];
+      const blocks = message.blocks.map((block) => {
+        if (block.kind !== 'bash') return block;
+        return {
+          ...block,
+          running: false,
+          output: typeof event.output === 'string' ? event.output : block.output,
+          exitCode: typeof event.exitCode === 'number' ? event.exitCode : null,
+          cancelled: Boolean(event.cancelled),
+          truncated: Boolean(event.truncated),
+          fullOutputPath: typeof event.fullOutputPath === 'string' ? event.fullOutputPath : null,
+          fullOutputError: typeof event.fullOutputError === 'string' ? event.fullOutputError : null,
+          error: event.error ? String(event.error) : null,
+        };
+      });
+      const messages = state.messages.slice();
+      messages[index] = { ...message, blocks };
+      return { ...state, messages };
+    }
+
     case 'crashed': {
       const messages = releaseRetrying(
-        state.messages.map((m) => (m.streaming ? { ...m, streaming: false, interrupted: true } : m)),
+        state.messages.map((m) => {
+          if (m.streaming) return { ...m, streaming: false, interrupted: true };
+          if (!isRunningBashMessage(m)) return m;
+          return {
+            ...m,
+            blocks: m.blocks.map((block) =>
+              block.kind === 'bash' && block.running
+                ? { ...block, running: false, cancelled: true, error: String(event.reason ?? 'pi 进程已退出') }
+                : block,
+            ),
+          };
+        }),
       );
       return {
         ...state,

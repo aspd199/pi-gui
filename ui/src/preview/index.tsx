@@ -419,6 +419,15 @@ function Preview() {
           onDelete={() => undefined}
           onOpenFolder={() => undefined}
           onOpenSettings={() => undefined}
+          onInsertPath={() => undefined}
+          onNotice={() => undefined}
+          onRenameEntry={async (_root, path, name) => `${path.replace(/[\\/][^\\/]*$/, '')}/${name}`}
+          onDeleteEntry={async () => undefined}
+          onRevealEntry={async () => undefined}
+          onListDir={async (root) => [
+            { name: 'src', path: `${root}/src`, isDir: true, hidden: false },
+            { name: 'README.md', path: `${root}/README.md`, isDir: false, hidden: false },
+          ]}
         />
       </div>
 

@@ -15,6 +15,7 @@ type ProcessEntry = { message: ChatMessage; hideMeta?: boolean };
 type Segment =
   | { kind: 'user'; key: string; message: ChatMessage }
   | { kind: 'final'; key: string; message: ChatMessage }
+  | { kind: 'bash'; key: string; message: ChatMessage }
   | { kind: 'process'; key: string; entries: ProcessEntry[] };
 
 function hasFinalText(blocks: Block[]): boolean {
@@ -73,6 +74,12 @@ function splitSegments(messages: ChatMessage[]): Segment[] {
     if (message.role === 'user') {
       flush();
       segments.push({ kind: 'user', key: message.id, message });
+      continue;
+    }
+    // 用户自己执行的 bash 不折进执行过程，始终直接可见
+    if (message.role === 'bash') {
+      flush();
+      segments.push({ kind: 'bash', key: message.id, message });
       continue;
     }
     if (runKey === null) runKey = message.id;

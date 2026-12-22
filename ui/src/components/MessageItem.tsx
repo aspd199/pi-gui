@@ -1,7 +1,7 @@
 import { useState } from 'react';
-import type { Block, ChatMessage } from '../state/store.ts';
+import type { BashBlock, Block, ChatMessage } from '../state/store.ts';
 import { IconButton } from './IconButton.tsx';
-import { Check, Copy } from './icons.tsx';
+import { Check, Copy, Spinner } from './icons.tsx';
 import { Markdown } from './Markdown.tsx';
 import { ToolCard } from './ToolCard.tsx';
 
@@ -14,13 +14,77 @@ function ThinkingBlock({ text }: { text: string }) {
   );
 }
 
+function BashCard({ block }: { block: BashBlock }) {
+  const prefix = block.excludeFromContext ? '!!' : '!';
+  const failed =
+    Boolean(block.error) || (!block.cancelled && block.exitCode !== null && block.exitCode !== 0);
+  const status = block.running
+    ? '运行中'
+    : block.cancelled
+      ? '已取消'
+      : block.error
+        ? '失败'
+        : block.exitCode !== null && block.exitCode !== 0
+          ? `退出码 ${block.exitCode}`
+          : '完成';
+  const truncation = block.truncated
+    ? block.fullOutputPath
+      ? `输出已截断，完整输出：${block.fullOutputPath}`
+      : block.fullOutputError
+        ? `输出已截断：${block.fullOutputError}`
+        : '输出已截断'
+    : null;
+
+  return (
+    <div
+      className={
+        'bash' +
+        (block.running ? ' is-running' : '') +
+        (failed ? ' is-error' : '') +
+        (block.cancelled ? ' is-cancelled' : '') +
+        (block.excludeFromContext ? ' is-excluded' : '')
+      }
+    >
+      <div className="bash-head">
+        <span className="bash-prefix">{prefix}</span>
+        <code className="bash-command" title={block.command}>
+          {block.command}
+        </code>
+        {block.excludeFromContext && <span className="bash-flag">不进入上下文</span>}
+        <span className="bash-meta">
+          {block.running && <Spinner size={11} />}
+          {status}
+        </span>
+      </div>
+      {(block.output || block.running) && (
+        <pre className="bash-output">
+          {block.output}
+          {block.running && <span className="caret" />}
+        </pre>
+      )}
+      {block.error && <div className="bash-error">{block.error}</div>}
+      {truncation && <div className="bash-note">{truncation}</div>}
+    </div>
+  );
+}
+
 function BlockView({ block, streaming }: { block: Block; streaming: boolean }) {
   if (block.kind === 'text') return <Markdown text={block.text} streaming={streaming} />;
   if (block.kind === 'thinking') return <ThinkingBlock text={block.text} />;
+  if (block.kind === 'bash') return <BashCard block={block} />;
   return <ToolCard block={block} />;
 }
 
 export function MessageItem({ message, hideMeta = false }: { message: ChatMessage; hideMeta?: boolean }) {
+  if (message.role === 'bash') {
+    const block = message.blocks.find((item): item is BashBlock => item.kind === 'bash');
+    if (!block) return null;
+    return (
+      <article className="msg msg-bash" data-msg-id={message.id}>
+        <BashCard block={block} />
+      </article>
+    );
+  }
   // 用户输入按原文显示：走 Markdown 会把 d:\_temp 里的 \_ 当转义吃掉反斜杠
   if (message.role === 'user') {
     return (

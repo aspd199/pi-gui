@@ -1,8 +1,9 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
 import { createPortal } from 'react-dom';
-import type { SessionSummary } from '../lib/ipc.ts';
+import type { DirEntry, SessionSummary } from '../lib/ipc.ts';
 import { useFocusTrap } from '../lib/use-focus-trap.ts';
 import { IconButton } from './IconButton.tsx';
+import { ProjectTree } from './ProjectTree.tsx';
 import {
   Check,
   ChevronDown,
@@ -24,6 +25,18 @@ export interface Project {
 
 const MENU_WIDTH = 168;
 const MENU_HEIGHT = 112;
+const SPLIT_RATIO_MIN = 0.15;
+const SPLIT_RATIO_MAX = 0.85;
+const MIN_SESSIONS_PX = 96;
+const MIN_TREE_PX = 120;
+
+function clampRatio(value: number, height: number): number {
+  if (!Number.isFinite(value)) return 0.58;
+  if (height <= 0) return Math.min(SPLIT_RATIO_MAX, Math.max(SPLIT_RATIO_MIN, value));
+  const low = Math.min(0.8, Math.max(SPLIT_RATIO_MIN, MIN_SESSIONS_PX / height));
+  const high = Math.max(low, Math.min(SPLIT_RATIO_MAX, 1 - MIN_TREE_PX / height));
+  return Math.min(high, Math.max(low, value));
+}
 
 function when(iso: string | null): string {
   if (!iso) return '';
@@ -132,6 +145,12 @@ export function SessionList({
   onDelete,
   onOpenFolder,
   onOpenSettings,
+  onListDir,
+  onInsertPath,
+  onNotice,
+  onRenameEntry,
+  onDeleteEntry,
+  onRevealEntry,
 }: {
   sessions: SessionSummary[];
   runningIds?: ReadonlySet<string>;
@@ -149,9 +168,24 @@ export function SessionList({
   onDelete: (session: SessionSummary) => void;
   onOpenFolder: (session: SessionSummary) => void;
   onOpenSettings: () => void;
+  onListDir: (root: string, dir?: string) => Promise<DirEntry[]>;
+  onInsertPath: (path: string) => void;
+  onNotice: (message: string) => void;
+  onRenameEntry: (root: string, path: string, name: string) => Promise<string>;
+  onDeleteEntry: (root: string, path: string) => Promise<void>;
+  onRevealEntry: (root: string, path: string) => Promise<void>;
 }) {
   const [searchOpen, setSearchOpen] = useState(false);
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
+  const [treeCollapsed, setTreeCollapsed] = useState(
+    () => localStorage.getItem('ui.sidebar-tree-collapsed') === '1',
+  );
+  const [splitRatio, setSplitRatio] = useState(() => {
+    const saved = Number(localStorage.getItem('ui.sidebar-split'));
+    return Number.isFinite(saved) ? clampRatio(saved, 0) : 0.58;
+  });
+  const [splitDragging, setSplitDragging] = useState(false);
+  const panesRef = useRef<HTMLDivElement>(null);
   const [sort, setSort] = useState<Sort>(readSort);
   const [sortOpen, setSortOpen] = useState(false);
   const sortRef = useRef<HTMLDivElement>(null);
@@ -165,6 +199,14 @@ export function SessionList({
   useEffect(() => {
     localStorage.setItem('ui.session-sort', JSON.stringify(sort));
   }, [sort]);
+
+  useEffect(() => {
+    localStorage.setItem('ui.sidebar-split', String(splitRatio));
+  }, [splitRatio]);
+
+  useEffect(() => {
+    localStorage.setItem('ui.sidebar-tree-collapsed', treeCollapsed ? '1' : '0');
+  }, [treeCollapsed]);
 
   useEffect(() => {
     if (!sortOpen) return;
@@ -315,6 +357,31 @@ export function SessionList({
     onRename(session, value);
   };
 
+  const startSplit = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (event.button !== 0) return;
+    const panes = panesRef.current;
+    if (!panes) return;
+    const rect = panes.getBoundingClientRect();
+    if (rect.height <= 0) return;
+    event.preventDefault();
+    const handle = event.currentTarget;
+    handle.setPointerCapture(event.pointerId);
+    setSplitDragging(true);
+    const onMove = (move: PointerEvent) => {
+      setSplitRatio(clampRatio((move.clientY - rect.top) / rect.height, rect.height));
+    };
+    const stop = () => {
+      setSplitDragging(false);
+      handle.removeEventListener('pointermove', onMove);
+      handle.removeEventListener('pointerup', stop);
+      handle.removeEventListener('pointercancel', stop);
+      if (handle.hasPointerCapture(event.pointerId)) handle.releasePointerCapture(event.pointerId);
+    };
+    handle.addEventListener('pointermove', onMove);
+    handle.addEventListener('pointerup', stop);
+    handle.addEventListener('pointercancel', stop);
+  };
+
   return (
     <aside className="sidebar">
       <div className="sidebar-actions">
@@ -424,7 +491,8 @@ export function SessionList({
         )}
       </div>
 
-      <div className="session-list">
+      <div className={'sidebar-panes' + (splitDragging ? ' is-splitting' : '')} ref={panesRef}>
+      <div className="session-list" style={{ flex: treeCollapsed ? '1 1 0' : `${splitRatio} 1 0` }}>
         {loading && groups.length === 0 && <p className="session-list-state">读取中…</p>}
         {!loading && groups.length === 0 && (
           <p className="session-list-state">{query ? '没有匹配的项目或会话' : '还没有项目，点左上角新建'}</p>
@@ -551,6 +619,31 @@ export function SessionList({
         })}
       </div>
 
+        {!treeCollapsed && (
+          <div
+            className="sidebar-split-handle"
+            role="separator"
+            aria-orientation="horizontal"
+            aria-label="调整会话列表与项目目录高度"
+            onPointerDown={startSplit}
+          />
+        )}
+
+        <ProjectTree
+          key={currentCwd ?? 'no-cwd'}
+          cwd={currentCwd}
+          collapsed={treeCollapsed}
+          grow={1 - splitRatio}
+          onToggleCollapsed={() => setTreeCollapsed((value) => !value)}
+          onListDir={onListDir}
+          onInsertPath={onInsertPath}
+          onNotice={onNotice}
+          onRenameEntry={onRenameEntry}
+          onDeleteEntry={onDeleteEntry}
+          onRevealEntry={onRevealEntry}
+        />
+      </div>
+
       <footer className="sidebar-footer">
         <span>{total} 个会话</span>
         <span className="sidebar-footer-end">
@@ -570,7 +663,7 @@ export function SessionList({
       {menu &&
         createPortal(
           <div
-            className="session-menu"
+            className="menu-popup"
             ref={menuRef}
             role="menu"
             aria-label="会话操作"
@@ -579,7 +672,7 @@ export function SessionList({
             <button
               type="button"
               role="menuitem"
-              className="session-menu-item"
+              className="menu-popup-item"
               autoFocus
               onClick={() => {
                 const target = menu.session;
@@ -592,7 +685,7 @@ export function SessionList({
             <button
               type="button"
               role="menuitem"
-              className="session-menu-item"
+              className="menu-popup-item"
               onClick={() => {
                 const target = menu.session;
                 setMenu(null);
@@ -601,11 +694,11 @@ export function SessionList({
             >
               重命名
             </button>
-            <div className="session-menu-sep" role="separator" />
+            <div className="menu-popup-sep" role="separator" />
             <button
               type="button"
               role="menuitem"
-              className="session-menu-item is-danger"
+              className="menu-popup-item is-danger"
               onClick={() => {
                 const target = menu.session;
                 setMenu(null);

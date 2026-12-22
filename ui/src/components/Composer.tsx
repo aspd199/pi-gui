@@ -1,5 +1,7 @@
 import {
+  forwardRef,
   useEffect,
+  useImperativeHandle,
   useMemo,
   useRef,
   useState,
@@ -7,7 +9,7 @@ import {
 } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import type { CommandInfo, FileHit, ImagePayload, ModelInfo, PromptBehavior } from '../lib/ipc.ts';
-import { BUILTIN_COMMANDS, isRuntimeCommandAllowed, parseBuiltin } from '../lib/commands.ts';
+import { BUILTIN_COMMANDS, isRuntimeCommandAllowed, parseBashInput, parseBuiltin } from '../lib/commands.ts';
 import { MenuSelect } from './MenuSelect.tsx';
 import { ArrowUp, FileText, Paperclip, Stop, Terminal } from './icons.tsx';
 
@@ -64,25 +66,13 @@ const THINKING_LABELS: Record<string, string> = {
   max: '最大',
 };
 
-export function Composer({
-  streaming,
-  draftKey,
-  draftFrom,
-  history,
-  cwd,
-  models,
-  model,
-  thinkingLevel,
-  thinkingLevels,
-  commands,
-  onSearchFiles,
-  onNotice,
-  onSend,
-  onAbort,
-  onSelectModel,
-  onSelectThinking,
-}: {
+export interface ComposerHandle {
+  insertPath: (path: string) => void;
+}
+
+export const Composer = forwardRef<ComposerHandle, {
   streaming: boolean;
+  bashRunning: boolean;
   draftKey: string;
   // draftKey 由占位 key 变成正式会话 id 时传入旧 key：只转移草稿，不重置输入
   draftFrom?: string | null;
@@ -99,7 +89,25 @@ export function Composer({
   onAbort: () => void;
   onSelectModel: (provider: string, id: string) => void;
   onSelectThinking: (level: string) => void;
-}) {
+}>(function Composer({
+  streaming,
+  bashRunning,
+  draftKey,
+  draftFrom,
+  history,
+  cwd,
+  models,
+  model,
+  thinkingLevel,
+  thinkingLevels,
+  commands,
+  onSearchFiles,
+  onNotice,
+  onSend,
+  onAbort,
+  onSelectModel,
+  onSelectThinking,
+}, ref) {
   const [value, setValue] = useState('');
   const [panel, setPanel] = useState<Panel | null>(null);
   const [query, setQuery] = useState('');
@@ -305,11 +313,14 @@ export function Composer({
     const current = valueRef.current;
     const glue = current && !/\s$/.test(current) ? ' ' : '';
     const next = current + glue + tokens;
+    valueRef.current = next;
     setValue(next);
     setPanel(null);
     const node = inputRef.current;
     if (node) setCaret(node, next.length);
   };
+
+  useImperativeHandle(ref, () => ({ insertPath: (path: string) => insertPaths([path]) }), [cwd]);
 
   const imageAllowed = () => {
     if (model && !model.images) {
@@ -493,6 +504,15 @@ export function Composer({
     const trimmed = value.trim();
     const text = trimmed || (images.length > 0 ? '看看这张图' : '');
     if (!text) return;
+    const bash = parseBashInput(text);
+    if (bash && images.length > 0) {
+      onNotice('bash 命令不能附带图片，先移除图片再执行');
+      return;
+    }
+    if (bash && bashRunning) {
+      onNotice('bash 命令正在运行，先停止它再执行新的');
+      return;
+    }
     const builtin = parseBuiltin(text);
     // 这两个命令不带参数时在本地打开选择器，不发给模型
     if (builtin?.action === 'model' && !builtin.arg) {
@@ -547,7 +567,12 @@ export function Composer({
     if (event.key === 'Escape') {
       event.preventDefault();
       if (panel) setPanel(null);
-      else if (streaming) onAbort();
+      else if (streaming || bashRunning) onAbort();
+      else if (bashDraft) {
+        setValue('');
+        setPanel(null);
+        setHistoryIndex(-1);
+      }
       return;
     }
 
@@ -573,6 +598,14 @@ export function Composer({
   };
 
   const sendLabel = streaming ? (mode === 'steer' ? '引导智能体' : '排队后续消息') : '发送';
+  const bashDraft = value.trimStart().startsWith('!');
+  const bashExcluded = bashDraft && value.trimStart().startsWith('!!');
+  const bashInput = parseBashInput(value);
+  const actionLabel = bashInput
+    ? bashInput.excludeFromContext
+      ? '执行 bash 命令（不进入上下文）'
+      : '执行 bash 命令'
+    : sendLabel;
 
   return (
     <div className="composer">
@@ -620,7 +653,12 @@ export function Composer({
       )}
 
       <div
-        className={'composer-card' + (dragging ? ' is-dropping' : '')}
+        className={
+          'composer-card' +
+          (dragging ? ' is-dropping' : '') +
+          (bashDraft ? ' is-bash' : '') +
+          (bashExcluded ? ' is-bash-excluded' : '')
+        }
         ref={cardRef}
         onDragOver={(event) => {
           if (!event.dataTransfer.types.includes('Files')) return;
@@ -700,6 +738,15 @@ export function Composer({
             </button>
           </div>
 
+          {bashDraft && (
+            <span
+              className="composer-bash-hint"
+              title="! 开头的命令直接执行并记入上下文；!! 开头的命令执行但不进入模型上下文"
+            >
+              {bashExcluded ? 'bash · 不进入上下文' : 'bash'}
+            </span>
+          )}
+
           <div className="composer-right">
             <MenuSelect
               label={model?.name ?? '模型'}
@@ -745,12 +792,12 @@ export function Composer({
               </div>
             )}
 
-            {streaming && (
+            {(streaming || bashRunning) && (
               <button
                 type="button"
                 className="composer-send is-stop"
-                title="中断"
-                aria-label="中断"
+                title={streaming ? '中断' : '停止 bash 命令'}
+                aria-label={streaming ? '中断' : '停止 bash 命令'}
                 onClick={onAbort}
               >
                 <Stop size={13} />
@@ -760,8 +807,8 @@ export function Composer({
             <button
               type="button"
               className="composer-send"
-              title={sendLabel}
-              aria-label={sendLabel}
+              title={actionLabel}
+              aria-label={actionLabel}
               onClick={() => submit(streaming ? mode : undefined)}
               disabled={!value.trim() && images.length === 0}
             >
@@ -772,4 +819,4 @@ export function Composer({
       </div>
     </div>
   );
-}
+});

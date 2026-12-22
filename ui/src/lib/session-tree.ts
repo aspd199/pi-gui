@@ -48,6 +48,10 @@ function entryText(entry: SessionEntry): string {
       })
       .join(' ');
   }
+  if (role === 'bashExecution') {
+    const command = (entry.message as { command?: unknown })?.command;
+    return clip(`! ${typeof command === 'string' ? command : ''}`, 76);
+  }
   if (role === 'user') return clip(text, 76) || '（空提问）';
   if (role === 'assistant') return '助手回复';
   return role ? `（${role}）` : '（消息）';

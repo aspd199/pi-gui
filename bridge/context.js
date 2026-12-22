@@ -34,8 +34,26 @@ function toolNamesOf(message) {
 function messageRoleReason(role) {
   if (role === 'system') return '系统提示';
   if (role === 'toolResult') return '工具结果';
+  if (role === 'bashExecution') return 'bash 命令记录';
   if (role !== 'user' && role !== 'assistant') return '不支持的消息类型';
   return null;
+}
+
+function bashTextOf(message) {
+  const prefix = message?.excludeFromContext ? '!!' : '!';
+  let text = `${prefix} ${String(message?.command ?? '')}`;
+  if (message?.output) text += `\n${String(message.output)}`;
+  if (message?.cancelled) text += '\n（已取消）';
+  else if (typeof message?.exitCode === 'number' && message.exitCode !== 0) {
+    text += `\n（退出码 ${message.exitCode}）`;
+  }
+  if (message?.truncated) {
+    text += '\n（输出已截断';
+    if (message.fullOutputPath) text += `，完整输出：${message.fullOutputPath}`;
+    else if (message.fullOutputError) text += `：${message.fullOutputError}`;
+    text += '）';
+  }
+  return text;
 }
 
 function blockText(block) {
@@ -230,19 +248,35 @@ export function readContext(sessionFile, leafId) {
     if (!message) continue;
     index += 1;
     const compacted = Boolean(compaction && compaction.skipped.has(entry.id));
-    let blocks = blockList(message);
+    const bash = message?.role === 'bashExecution';
+    const excluded = bash && Boolean(message.excludeFromContext);
+    let blocks = bash
+      ? [
+          {
+            index: 0,
+            type: 'bash',
+            text: bashTextOf(message),
+            editable: false,
+            reason: excluded ? '不进入模型上下文（!!）' : 'bash 命令记录（只读）',
+          },
+        ]
+      : blockList(message);
     if (compacted) {
       blocks = blocks.map((block) => ({ ...block, editable: false, reason: '已被压缩摘要替代' }));
     }
     const classified = classify(message, blocks);
     const editable = compacted ? false : classified.editable;
-    const reason = compacted ? '已被压缩摘要替代' : classified.reason;
+    const reason = compacted
+      ? '已被压缩摘要替代'
+      : excluded
+        ? '不进入模型上下文（!!）'
+        : classified.reason;
     messages.push({
       entryId: entry.id,
       index,
       role: message?.role ?? 'unknown',
       timestamp: entry.timestamp ?? message?.timestamp ?? null,
-      text: textOf(message?.content),
+      text: bash ? bashTextOf(message) : textOf(message?.content),
       editable,
       reason,
       tools: classified.tools,

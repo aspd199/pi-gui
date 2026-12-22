@@ -8,8 +8,9 @@ import {
   type CSSProperties,
   type PointerEvent as ReactPointerEvent,
 } from 'react';
-import { Composer } from './components/Composer.tsx';
+import { Composer, type ComposerHandle } from './components/Composer.tsx';
 import { Conversation } from './components/Conversation.tsx';
+import { FileRefContext, type FileRefActions } from './components/FileRefMenu.tsx';
 import { ExtUi, type UiResponse } from './components/ExtUi.tsx';
 import { Header } from './components/Header.tsx';
 import { IconButton } from './components/IconButton.tsx';
@@ -29,12 +30,16 @@ import {
   BridgeClient,
   Method,
   isOutcomeUnknown,
+  type BashResult,
+  type BashRun,
   type BridgeStatus,
   type ContextApplyResult,
   type ContextEdits,
   type ContextSnapshot,
+  type DirEntry,
   type EnvReport,
   type FileHit,
+  type FileRefInfo,
   type ImagePayload,
   type LogLine,
   type MetaInfo,
@@ -44,8 +49,14 @@ import {
   type StartupInfo,
   type UpdateInfo,
 } from './lib/ipc.ts';
-import { initialState, reducer, type Block, type PromptQueue } from './state/store.ts';
-import { BUILTIN_COMMANDS, isRuntimeCommandAllowed, parseBuiltin, type ParsedBuiltin } from './lib/commands.ts';
+import { initialState, isBashRunning, reducer, type Block, type PromptQueue } from './state/store.ts';
+import {
+  BUILTIN_COMMANDS,
+  isRuntimeCommandAllowed,
+  parseBashInput,
+  parseBuiltin,
+  type ParsedBuiltin,
+} from './lib/commands.ts';
 import { flattenTree, type TreeNode } from './lib/session-tree.ts';
 import { useFocusTrap } from './lib/use-focus-trap.ts';
 
@@ -144,6 +155,9 @@ export default function App() {
   const [contextError, setContextError] = useState<string | null>(null);
   const [contextBusy, setContextBusy] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const composerRef = useRef<ComposerHandle>(null);
+  const fileRefInfoCache = useRef(new Map<string, { expires: number; value: FileRefInfo | null }>());
+  const fileRefImageCache = useRef(new Map<string, Promise<string | null>>());
 
   // 运行中的会话列表由桥接 LIST 决定，切换会话不影响后台运行标记
   const refreshRunning = useCallback(async () => {
@@ -195,6 +209,7 @@ export default function App() {
   const currentRunning =
     sessionKey !== null &&
     (runningSessions.has(sessionKey) || (current?.id != null && runningSessions.has(current.id)));
+  const bashRunning = isBashRunning(state.messages);
 
   // 左侧标记说在跑、输入框却已收尾时以桥接状态为准回正，避免两处长时间不一致
   useEffect(() => {
@@ -268,6 +283,10 @@ export default function App() {
             }
             // 新桥接内存里没有这些会话，排队中的引导 / 后续消息也一并作废
             dispatch({ type: 'event', event: { kind: 'queue', steering: [], followUp: [] } });
+            dispatch({
+              type: 'event',
+              event: { kind: 'bash_end', cancelled: true, error: '连接已重建，bash 命令已中断' },
+            });
           }
           if (record?.type === 'fatal') dispatch({ type: 'error', message: record.error?.message ?? '桥接初始化失败' });
           const sessionKey = record?.type === 'event' ? record.sessionKey : null;
@@ -410,12 +429,27 @@ export default function App() {
       } else if (dir) {
         options.cwd = dir;
       }
+      // 切回正在执行 bash 的会话时恢复该命令项；等历史 hydrate 之后再补，避免被历史消息覆盖
+      let openedBash: BashRun | null = null;
+      const resumeBash = () => {
+        if (!openedBash) return;
+        dispatch({
+          type: 'event',
+          event: {
+            kind: 'bash_start',
+            command: openedBash.command,
+            excludeFromContext: openedBash.excludeFromContext,
+            output: openedBash.output,
+          },
+        });
+      };
       const openPromise = client
         .request<{
           key?: string;
           sessionId: string | null;
           state?: string;
           queue?: { steering?: string[]; followUp?: string[] };
+          bash?: BashRun | null;
           startup?: StartupInfo | null;
         }>(Method.OPEN, { key, options }, 90000)
         .then((opened) => {
@@ -426,6 +460,7 @@ export default function App() {
             key = actualKey;
             currentKey.current = actualKey;
           }
+          openedBash = opened.bash ?? null;
           setStartup(opened.startup ?? null);
           setCurrent((value) => {
             if (!value || (value.key !== requestedKey && value.key !== actualKey)) return value;
@@ -462,6 +497,9 @@ export default function App() {
           dispatch({ type: 'hydrate', messages: history.messages });
           setOlderCursor(history.before);
           setHasOlder(history.hasMore);
+          await openPromise;
+          if (stale()) return;
+          resumeBash();
         } catch (error) {
           if (!stale()) dispatch({ type: 'error', message: messageOf(error) });
         } finally {
@@ -470,6 +508,7 @@ export default function App() {
       } else {
         try {
           await openPromise;
+          if (!stale()) resumeBash();
         } finally {
           if (!stale()) setOpening(false);
         }
@@ -529,6 +568,95 @@ export default function App() {
     [client, current?.cwd],
   );
 
+  const listDir = useCallback(
+    async (root: string, dir?: string): Promise<DirEntry[]> => {
+      const result = await client.request<{ entries: DirEntry[] }>(
+        Method.FS_LIST,
+        { root, dir },
+        15000,
+      );
+      return result.entries;
+    },
+    [client],
+  );
+
+  const inspectFileRef = useCallback(
+    async (root: string, target: string): Promise<FileRefInfo | null> => {
+      const key = `${root}\0${target}`;
+      const cached = fileRefInfoCache.current.get(key);
+      if (cached && cached.expires > Date.now()) return cached.value;
+      let value: FileRefInfo | null = null;
+      try {
+        const result = await client.request<{ file: FileRefInfo | null }>(
+          Method.FS_INSPECT,
+          { root, path: target },
+          10000,
+        );
+        value = result.file ?? null;
+      } catch {
+        value = null;
+      }
+      fileRefInfoCache.current.set(key, {
+        value,
+        expires: Date.now() + (value ? 5000 : 2500),
+      });
+      if (fileRefInfoCache.current.size > 500) {
+        const oldest = fileRefInfoCache.current.keys().next().value;
+        if (oldest !== undefined) fileRefInfoCache.current.delete(oldest);
+      }
+      return value;
+    },
+    [client],
+  );
+
+  const readFileRefImage = useCallback(
+    (root: string, target: string): Promise<string | null> => {
+      const key = `${root}\0${target}`;
+      const cached = fileRefImageCache.current.get(key);
+      if (cached) return cached;
+      const promise = client
+        .request<{ dataUrl: string }>(Method.FS_IMAGE, { root, path: target }, 30000)
+        .then((result) => result.dataUrl || null)
+        .catch(() => {
+          fileRefImageCache.current.delete(key);
+          return null;
+        });
+      fileRefImageCache.current.set(key, promise);
+      return promise;
+    },
+    [client],
+  );
+
+  const renameTreeEntry = useCallback(
+    async (root: string, path: string, name: string): Promise<string> => {
+      const result = await client.request<{ path: string }>(
+        Method.FS_RENAME,
+        { root, path, name },
+        30000,
+      );
+      fileRefInfoCache.current.clear();
+      fileRefImageCache.current.clear();
+      return result.path;
+    },
+    [client],
+  );
+
+  const deleteTreeEntry = useCallback(
+    async (root: string, path: string): Promise<void> => {
+      await client.request(Method.FS_DELETE, { root, path }, 60000);
+      fileRefInfoCache.current.clear();
+      fileRefImageCache.current.clear();
+    },
+    [client],
+  );
+
+  const revealTreeEntry = useCallback(
+    async (_root: string, path: string): Promise<void> => {
+      await invoke('reveal_path', { path });
+    },
+    [],
+  );
+
   const selectModel = useCallback(
     async (provider: string, id: string) => {
       if (!current) return;
@@ -561,6 +689,41 @@ export default function App() {
     window.setTimeout(() => setNotice((value) => (value === message ? null : value)), 9000);
   }, []);
   notifyRef.current = notify;
+
+  const openUrl = useCallback(
+    async (url: string) => {
+      try {
+        await invoke('open_url', { url });
+      } catch (error) {
+        notify('打开链接失败：' + messageOf(error));
+      }
+    },
+    [notify],
+  );
+
+  const fileRefActions = useMemo<FileRefActions>(
+    () => ({
+      cwd: current?.cwd ?? null,
+      inspect: inspectFileRef,
+      readImage: readFileRefImage,
+      onInsertPath: (path) => composerRef.current?.insertPath(path),
+      onRenameEntry: renameTreeEntry,
+      onDeleteEntry: deleteTreeEntry,
+      onRevealEntry: revealTreeEntry,
+      onOpenUrl: openUrl,
+      onNotice: notify,
+    }),
+    [
+      current?.cwd,
+      inspectFileRef,
+      readFileRefImage,
+      renameTreeEntry,
+      deleteTreeEntry,
+      revealTreeEntry,
+      openUrl,
+      notify,
+    ],
+  );
 
   // fork / clone 已把结果写进新会话文件：关掉旧进程再按 id 打开，避免两个 key 指向同一文件
   const adoptSession = useCallback(
@@ -982,6 +1145,40 @@ export default function App() {
   const send = useCallback(
     async (text: string, behavior?: PromptBehavior, images?: ImagePayload[]) => {
       if (!current) return;
+      const bash = parseBashInput(text);
+      if (bash) {
+        if (bashRunning) {
+          notify('bash 命令正在运行，先停止它再执行新的');
+          return;
+        }
+        const key = current.key;
+        try {
+          await client.request<BashResult>(
+            Method.BASH,
+            {
+              key,
+              command: bash.command,
+              options: {
+                excludeFromContext: bash.excludeFromContext,
+                ...(current.cwd ? { cwd: current.cwd } : {}),
+                ...(current.id ? { sessionId: current.id } : {}),
+              },
+            },
+            86400000,
+          );
+        } catch (error) {
+          // 旧会话的命令结束后当前可能已切到别的会话，只允许收尾它自己的视图
+          if (currentKey.current === key) {
+            dispatch({
+              type: 'error',
+              message: isOutcomeUnknown(error)
+                ? 'bash 命令结果未知，请先检查再重试'
+                : messageOf(error),
+            });
+          }
+        }
+        return;
+      }
       const builtin = parseBuiltin(text);
       if (builtin) {
         try {
@@ -1054,20 +1251,26 @@ export default function App() {
         void refresh();
       }
     },
-    [client, current, meta?.commands, notify, refresh, runBuiltin],
+    [bashRunning, client, current, meta?.commands, notify, refresh, runBuiltin],
   );
 
   const promptHistory = useMemo(
     () =>
       state.messages
-        .filter((message) => message.role === 'user')
-        .map((message) =>
-          message.blocks
-            .filter((block): block is Extract<Block, { kind: 'text' }> => block.kind === 'text')
-            .map((block) => block.text)
-            .join('\n')
-            .trim(),
-        )
+        .map((message) => {
+          if (message.role === 'user') {
+            return message.blocks
+              .filter((block): block is Extract<Block, { kind: 'text' }> => block.kind === 'text')
+              .map((block) => block.text)
+              .join('\n')
+              .trim();
+          }
+          if (message.role === 'bash') {
+            const bash = message.blocks.find((block) => block.kind === 'bash');
+            return bash && bash.kind === 'bash' ? `${bash.excludeFromContext ? '!!' : '!'}${bash.command}` : '';
+          }
+          return '';
+        })
         .filter(Boolean),
     [state.messages],
   );
@@ -1075,6 +1278,22 @@ export default function App() {
   const abort = useCallback(async () => {
     if (!current) return;
     const key = current.key;
+    // 与 TUI 的 Esc 一致：生成中只中断本轮；没有生成时停止正在执行的 bash 命令
+    if (!state.streaming && bashRunning) {
+      try {
+        const result = await client.request<{ aborted: boolean }>(Method.ABORT_BASH, { key }, 30000);
+        if (currentKey.current !== key) return;
+        if (!result?.aborted) {
+          dispatch({
+            type: 'event',
+            event: { kind: 'bash_end', cancelled: true, error: '会话已断开，bash 命令已中断' },
+          });
+        }
+      } catch (error) {
+        if (currentKey.current === key) notify('停止 bash 命令失败：' + messageOf(error));
+      }
+      return;
+    }
     try {
       const result = await client.request<{ aborted: boolean; reason?: string }>(
         Method.ABORT,
@@ -1093,7 +1312,7 @@ export default function App() {
       dispatch({ type: 'interrupt_run' });
       dispatch({ type: 'error', message: messageOf(error) });
     }
-  }, [client, current, notify]);
+  }, [bashRunning, client, current, notify, state.streaming]);
 
   const startResize = (event: ReactPointerEvent<HTMLDivElement>) => {
     if (event.button !== 0) return;
@@ -1262,6 +1481,12 @@ export default function App() {
           onDelete={(session) => void removeSession(session)}
           onOpenFolder={(session) => void openSessionFolder(session)}
           onOpenSettings={() => setSettingsOpen(true)}
+          onListDir={listDir}
+          onInsertPath={(path) => composerRef.current?.insertPath(path)}
+          onNotice={notify}
+          onRenameEntry={renameTreeEntry}
+          onDeleteEntry={deleteTreeEntry}
+          onRevealEntry={revealTreeEntry}
         />
       </div>
 
@@ -1332,15 +1557,17 @@ export default function App() {
         <div className="chat">
           {current ? (
             <>
-              <Conversation
-                messages={state.messages}
-                queue={state.queue}
-                streaming={state.streaming}
-                opening={opening}
-                hasOlder={hasOlder}
-                loadingOlder={loadingOlder}
-                onLoadOlder={loadOlder}
-              />
+              <FileRefContext.Provider value={fileRefActions}>
+                <Conversation
+                  messages={state.messages}
+                  queue={state.queue}
+                  streaming={state.streaming}
+                  opening={opening}
+                  hasOlder={hasOlder}
+                  loadingOlder={loadingOlder}
+                  onLoadOlder={loadOlder}
+                />
+              </FileRefContext.Provider>
               {state.retry && (
                 <div className="retry-banner" role="status">
                   <span className="retry-banner-text">
@@ -1352,7 +1579,9 @@ export default function App() {
                 </div>
               )}
               <Composer
+                ref={composerRef}
                 streaming={state.streaming}
+                bashRunning={bashRunning}
                 draftKey={current.id ?? current.key}
                 draftFrom={current.draftFrom ?? null}
                 history={promptHistory}

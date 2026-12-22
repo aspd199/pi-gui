@@ -85,6 +85,171 @@ fn open_folder(path: String) -> Result<(), String> {
         .map_err(|err| format!("打开文件夹失败: {err}"))
 }
 
+#[cfg(target_os = "windows")]
+fn open_external_url(url: &str) -> Result<(), String> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(
+            hwnd: isize,
+            operation: *const u16,
+            file: *const u16,
+            parameters: *const u16,
+            directory: *const u16,
+            show_cmd: i32,
+        ) -> isize;
+    }
+
+    let wide = |value: &str| -> Vec<u16> {
+        OsStr::new(value)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    };
+    let operation = wide("open");
+    let file = wide(url);
+    let result = unsafe {
+        ShellExecuteW(
+            0,
+            operation.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1,
+        )
+    };
+    if result > 32 {
+        Ok(())
+    } else {
+        Err(format!("打开链接失败（错误码 {result}）"))
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn open_external_url(url: &str) -> Result<(), String> {
+    std::process::Command::new("open")
+        .arg(url)
+        .spawn()
+        .map(|_| ())
+        .map_err(|err| format!("打开链接失败: {err}"))
+}
+
+#[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+fn open_external_url(url: &str) -> Result<(), String> {
+    std::process::Command::new("xdg-open")
+        .arg(url)
+        .spawn()
+        .map(|_| ())
+        .map_err(|err| format!("打开链接失败: {err}"))
+}
+
+#[cfg(target_os = "windows")]
+fn reveal_in_explorer(path: &std::path::Path) -> Result<(), String> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::process::CommandExt;
+
+    type Hr = i32;
+    const S_OK: Hr = 0;
+    const S_FALSE: Hr = 1;
+    const COINIT_APARTMENTTHREADED: u32 = 0x2;
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ILCreateFromPathW(psz_path: *const u16) -> *mut c_void;
+        fn ILFree(pidl: *mut c_void);
+        fn SHOpenFolderAndSelectItems(
+            pidl_folder: *const c_void,
+            cidl: u32,
+            apidl: *const *const c_void,
+            flags: u32,
+        ) -> Hr;
+    }
+
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoInitializeEx(reserved: *mut c_void, coinit: u32) -> Hr;
+        fn CoUninitialize();
+    }
+
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let init = unsafe { CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED) };
+    let com_ready = init == S_OK || init == S_FALSE;
+
+    if com_ready {
+        let mut opened = false;
+        let pidl = unsafe { ILCreateFromPathW(wide.as_ptr()) };
+        if !pidl.is_null() {
+            let hr = unsafe { SHOpenFolderAndSelectItems(pidl, 0, std::ptr::null(), 0) };
+            unsafe { ILFree(pidl) };
+            opened = hr == S_OK;
+        }
+        unsafe { CoUninitialize() };
+        if opened {
+            return Ok(());
+        }
+    }
+
+    let arg = format!("/select,\"{}\"", path.display());
+    std::process::Command::new("explorer.exe")
+        .raw_arg(arg)
+        .spawn()
+        .map(|_| ())
+        .map_err(|err| format!("打开资源管理器失败: {err}"))
+}
+
+#[cfg(target_os = "macos")]
+fn reveal_in_explorer(path: &std::path::Path) -> Result<(), String> {
+    std::process::Command::new("open")
+        .arg("-R")
+        .arg(path)
+        .spawn()
+        .map(|_| ())
+        .map_err(|err| format!("打开资源管理器失败: {err}"))
+}
+
+#[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+fn reveal_in_explorer(path: &std::path::Path) -> Result<(), String> {
+    let target = path.parent().unwrap_or(path);
+    std::process::Command::new("xdg-open")
+        .arg(target)
+        .spawn()
+        .map(|_| ())
+        .map_err(|err| format!("打开资源管理器失败: {err}"))
+}
+
+#[tauri::command]
+fn reveal_path(path: String) -> Result<(), String> {
+    let target = std::path::PathBuf::from(&path);
+    let meta = std::fs::metadata(&target).map_err(|err| format!("路径不存在: {err}"))?;
+    if !meta.is_file() && !meta.is_dir() {
+        return Err(format!("不是文件或文件夹: {path}"));
+    }
+    if target.parent().is_none() {
+        return Err("不能操作磁盘根目录".to_string());
+    }
+    reveal_in_explorer(&target)
+}
+
+#[tauri::command]
+fn open_url(url: String) -> Result<(), String> {
+    let url = url.trim();
+    let lower = url.to_ascii_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("mailto:")) {
+        return Err(format!("不支持的链接: {url}"));
+    }
+    if url.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
+        return Err(format!("链接包含非法字符: {url}"));
+    }
+    open_external_url(url)
+}
+
 const MAX_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
 
 #[derive(serde::Serialize)]
@@ -186,6 +351,8 @@ pub fn run() {
             pick_files,
             pick_folder,
             open_folder,
+            open_url,
+            reveal_path,
             read_image,
         ])
         .setup(|app| {

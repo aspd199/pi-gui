@@ -14,6 +14,7 @@ const ROLE_LABEL: Record<string, string> = {
   assistant: '助手',
   toolResult: '工具',
   system: '系统',
+  bashExecution: 'bash',
 };
 
 function preview(text: string, max = 64): string {

@@ -86,6 +86,8 @@ export function mapEvent(raw) {
       return { kind: 'tool_update', tool: raw.toolName, callId: raw.toolCallId, raw };
     case 'tool_execution_end':
       return { kind: 'tool_end', tool: raw.toolName, callId: raw.toolCallId, raw };
+    case 'bash_execution_update':
+      return { kind: 'bash_update', id: raw.id ?? null, delta: String(raw.delta ?? '') };
     case 'extension_ui_request':
       return { kind: 'ui', method: raw.method, payload: raw, raw };
     case 'extension_error':
@@ -114,6 +116,17 @@ function toModelInfo(model) {
   };
 }
 
+function normalizeBashResult(result) {
+  return {
+    output: typeof result?.output === 'string' ? result.output : '',
+    exitCode: typeof result?.exitCode === 'number' ? result.exitCode : null,
+    cancelled: Boolean(result?.cancelled),
+    truncated: Boolean(result?.truncated),
+    fullOutputPath: typeof result?.fullOutputPath === 'string' ? result.fullOutputPath : null,
+    fullOutputError: typeof result?.fullOutputError === 'string' ? result.fullOutputError : null,
+  };
+}
+
 export class PiSession {
   #key;
   #options;
@@ -125,6 +138,8 @@ export class PiSession {
   #uiState = new Map();
   #pendingUi = new Map();
   #queue = { steering: [], followUp: [] };
+  /** @type {{ id: string | null, command: string, excludeFromContext: boolean, output: string } | null} */
+  #bash = null;
   #settleWaiters = [];
   #sessionId = null;
   #sessionFile = null;
@@ -167,6 +182,19 @@ export class PiSession {
   // 排队中的引导 / 后续消息：pi 只在真正送达时才产出用户消息事件，切回会话靠它立即还原
   get queue() {
     return { steering: [...this.#queue.steering], followUp: [...this.#queue.followUp] };
+  }
+
+  get bashState() {
+    if (!this.#bash) return null;
+    return {
+      command: this.#bash.command,
+      excludeFromContext: this.#bash.excludeFromContext,
+      output: this.#bash.output,
+    };
+  }
+
+  get isBashRunning() {
+    return this.#bash !== null;
   }
 
   // 最近一次启动的实况：参数、工作目录、耗时。已就绪的会话再次 start() 不会覆盖它
@@ -274,6 +302,68 @@ export class PiSession {
       // 中断失败往往是进程已经不响应了，直接丢弃客户端，避免状态卡在 streaming
       this.#discardClient();
       throw normalizeError(err, ErrorCode.COMMAND_FAILED);
+    }
+  }
+
+  async abortBash() {
+    if (!this.#client) return;
+    try {
+      await withTimeout(this.#client.abortBash(), this.#options.abortTimeoutMs ?? 15000, '停止 bash');
+    } catch (err) {
+      throw normalizeError(err, ErrorCode.COMMAND_FAILED);
+    }
+  }
+
+  // 与 TUI 的 ! / !! 命令同源：RPC 的 bash 命令，执行结果由 pi 自己记入会话
+  /**
+   * @param {string} command
+   * @param {{ excludeFromContext?: boolean, timeoutMs?: number }} [options]
+   */
+  async bash(command, options = {}) {
+    if (this.#state === SessionState.STOPPED) {
+      throw new BridgeError(ErrorCode.BAD_STATE, `会话 ${this.#key} 已关闭`);
+    }
+    const text = String(command ?? '').trim();
+    if (!text) throw new BridgeError(ErrorCode.BAD_STATE, 'bash 命令不能为空');
+    if (this.#bash) {
+      throw new BridgeError(ErrorCode.BAD_STATE, '已有 bash 命令在运行，先停止它再执行');
+    }
+    const run = { id: null, command: text, excludeFromContext: Boolean(options.excludeFromContext), output: '' };
+    this.#bash = run;
+    try {
+      if (this.#state === SessionState.IDLE || this.#state === SessionState.ERROR) {
+        await this.start();
+      }
+      const client = await this.#ensureClient();
+      this.#emit({ kind: 'bash_start', command: run.command, excludeFromContext: run.excludeFromContext });
+      const result = await this.#sendLong(
+        client,
+        { type: 'bash', command: run.command, excludeFromContext: run.excludeFromContext },
+        options.timeoutMs ?? 0,
+        'bash 命令',
+        (id) => {
+          run.id = id;
+        },
+      );
+      const normalized = normalizeBashResult(result);
+      this.#emit({ kind: 'bash_end', ...normalized, error: null });
+      return normalized;
+    } catch (err) {
+      const error = normalizeError(err, ErrorCode.COMMAND_FAILED);
+      if (error.code === ErrorCode.PROCESS_EXITED) this.#discardClient();
+      this.#emit({
+        kind: 'bash_end',
+        output: run.output,
+        exitCode: null,
+        cancelled: false,
+        truncated: false,
+        fullOutputPath: null,
+        fullOutputError: null,
+        error: error.message,
+      });
+      throw error;
+    } finally {
+      if (this.#bash === run) this.#bash = null;
     }
   }
 
@@ -556,10 +646,11 @@ export class PiSession {
   /**
    * @param {any} client
    * @param {Record<string, unknown>} command
-   * @param {number} timeoutMs
+   * @param {number} timeoutMs 0 表示不设超时，由 abort 或进程退出收尾
    * @param {string} label
+   * @param {(id: string) => void} [onId]
    */
-  async #sendLong(client, command, timeoutMs, label) {
+  async #sendLong(client, command, timeoutMs, label, onId) {
     const stdin = client.process?.stdin ?? client.child?.stdin ?? null;
     const pending = client.pendingRequests;
     const available =
@@ -576,6 +667,7 @@ export class PiSession {
       return response.data;
     }
     const id = `req_${++client.requestId}`;
+    onId?.(id);
     const reply = new Promise((resolve, reject) => {
       pending.set(id, { resolve, reject });
       try {
@@ -587,7 +679,7 @@ export class PiSession {
       }
     });
     try {
-      const response = await withTimeout(reply, timeoutMs, label);
+      const response = timeoutMs > 0 ? await withTimeout(reply, timeoutMs, label) : await reply;
       if (!response.success) throw new Error(response.error);
       return response.data;
     } finally {
@@ -666,6 +758,14 @@ export class PiSession {
     this.#touchWaiters();
     const ev = mapEvent(raw);
     if (!ev) return;
+    if (ev.kind === 'bash_update') {
+      // 迟到的其它 bash 更新（非本会话当前命令）不串到正在显示的命令上
+      if (!this.#bash || (this.#bash.id !== null && ev.id !== this.#bash.id)) return;
+      if (!ev.delta) return;
+      this.#bash.output += ev.delta;
+      this.#emit({ kind: 'bash_update', delta: ev.delta });
+      return;
+    }
     if (ev.kind === 'run_start') this.#setState(SessionState.STREAMING);
     if (ev.kind === 'queue') this.#queue = { steering: ev.steering, followUp: ev.followUp };
     if (ev.kind === 'settled') {
@@ -783,6 +883,7 @@ export class PiSession {
     this.#uiState.clear();
     this.#pendingUi.clear();
     this.#queue = { steering: [], followUp: [] };
+    this.#bash = null;
     this.#setState(SessionState.IDLE);
     this.#settleAll(new BridgeError(ErrorCode.PROCESS_EXITED, 'pi 进程已退出，会话已重置'));
     if (wasConnected) this.#emit({ kind: 'crashed', reason });

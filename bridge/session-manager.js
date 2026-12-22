@@ -149,6 +149,22 @@ export class SessionManager {
     return this.enqueue(actualKey, () => session.prompt(message, options));
   }
 
+  // 运行中也允许执行（TUI 同样不打断本轮），不能进 prompt 队列
+  /**
+   * @param {string} key
+   * @param {string} command
+   * @param {{ cwd?: string, sessionId?: string, sessionDir?: string, excludeFromContext?: boolean, timeoutMs?: number }} [options]
+   */
+  async bash(key, command, options = {}) {
+    const identity = {};
+    for (const field of ['cwd', 'sessionId', 'sessionDir']) {
+      if (options[field]) identity[field] = options[field];
+    }
+    const session = await this.open(key, identity);
+    this.#touch(session.key);
+    return session.bash(command, options);
+  }
+
   async close(key) {
     const session = this.get(key);
     if (!session) return false;

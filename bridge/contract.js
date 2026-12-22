@@ -3,7 +3,9 @@
 export const Method = Object.freeze({
   OPEN: 'open',
   PROMPT: 'prompt',
+  BASH: 'bash',
   ABORT: 'abort',
+  ABORT_BASH: 'abort_bash',
   STATE: 'state',
   CLOSE: 'close',
   LIST: 'list',
@@ -24,6 +26,11 @@ export const Method = Object.freeze({
   CONTEXT_READ: 'context_read',
   CONTEXT_APPLY: 'context_apply',
   FILES: 'files',
+  FS_LIST: 'fs_list',
+  FS_RENAME: 'fs_rename',
+  FS_DELETE: 'fs_delete',
+  FS_INSPECT: 'fs_inspect',
+  FS_IMAGE: 'fs_image',
   RENAME_SESSION: 'rename_session',
   DELETE_SESSION: 'delete_session',
   RESPOND_UI: 'respond_ui',
@@ -39,11 +46,14 @@ export const Method = Object.freeze({
 // 写类方法：桥接失联时结果未知，调用方不得自动重放
 export const MUTATING_METHODS = Object.freeze([
   Method.PROMPT,
+  Method.BASH,
   Method.COMPACT,
   Method.EXPORT,
   Method.FORK,
   Method.CLONE,
   Method.CONTEXT_APPLY,
+  Method.FS_RENAME,
+  Method.FS_DELETE,
   Method.RENAME_SESSION,
   Method.DELETE_SESSION,
   Method.SET_NAME,
@@ -52,6 +62,42 @@ export const MUTATING_METHODS = Object.freeze([
   Method.GUI_CONFIG_WRITE,
   Method.SYSTEM_WRITE,
 ]);
+
+/**
+ * @typedef {Object} BashResult
+ * @property {string} output
+ * @property {number | null} exitCode
+ * @property {boolean} cancelled
+ * @property {boolean} truncated
+ * @property {string | null} [fullOutputPath]
+ * @property {string | null} [fullOutputError]
+ */
+
+/**
+ * 正在运行的 bash 命令快照（切回会话时恢复未结束的命令项）
+ * @typedef {Object} BashRun
+ * @property {string} command
+ * @property {boolean} excludeFromContext
+ * @property {string} output
+ */
+
+/**
+ * 目录树单个条目：path 为绝对路径，hidden 表示点开头的名字
+ * @typedef {Object} DirEntry
+ * @property {string} name
+ * @property {string} path
+ * @property {boolean} isDir
+ * @property {boolean} hidden
+ */
+
+/**
+ * 对话中文件引用的解析结果：path 为项目内的绝对路径
+ * @typedef {Object} FileRefInfo
+ * @property {string} path
+ * @property {string} name
+ * @property {boolean} isDir
+ * @property {boolean} image
+ */
 
 /**
  * @typedef {'global' | 'project'} ConfigScope

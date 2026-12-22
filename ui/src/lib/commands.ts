@@ -51,3 +51,17 @@ export function parseBuiltin(text: string): ParsedBuiltin | null {
   if (!command) return null;
   return { ...command, arg: (match[2] ?? '').trim() };
 }
+
+// 与 pi TUI 相同：! 执行并记入上下文，!! 执行但不进入模型上下文；只有前缀没有命令时按普通消息处理
+export interface BashInput {
+  command: string;
+  excludeFromContext: boolean;
+}
+
+export function parseBashInput(text: string): BashInput | null {
+  const trimmed = text.trim();
+  if (!trimmed.startsWith('!')) return null;
+  const excludeFromContext = trimmed.startsWith('!!');
+  const command = (excludeFromContext ? trimmed.slice(2) : trimmed.slice(1)).trim();
+  return command ? { command, excludeFromContext } : null;
+}

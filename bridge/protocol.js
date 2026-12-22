@@ -1,5 +1,6 @@
 import { BridgeError, ErrorCode } from './errors.js';
 import { searchFiles } from './files.js';
+import { listDirectory, renameEntry, deleteEntry, inspectEntry, readImage } from './fs-tree.js';
 import { listSessions, renameSession, deleteSession, assertExportPath } from './sessions.js';
 import { readHistoryPage } from './session-history.js';
 import { checkForUpdate } from './update-check.js';
@@ -43,6 +44,7 @@ export function createDispatcher(manager, { onEvent, piVersion, onGuiConfigChang
           sessionId: session.sessionId,
           state: session.state,
           queue: session.queue,
+          bash: session.bashState,
           startup: session.startup ?? null,
         });
       }
@@ -50,11 +52,20 @@ export function createDispatcher(manager, { onEvent, piVersion, onGuiConfigChang
         const result = await manager.prompt(params.key, params.message, params.options);
         return response(id, result);
       }
+      case Method.BASH: {
+        return response(id, await manager.bash(params.key, params.command, params.options));
+      }
       case Method.ABORT: {
         const session = manager.get(params.key);
         // 中断幂等：没有这个会话说明确实没在跑，报错只会给出一个点了没用的停止按钮
         if (!session) return response(id, { aborted: false, reason: 'no-session' });
         await session.abort();
+        return response(id, { aborted: true });
+      }
+      case Method.ABORT_BASH: {
+        const session = manager.get(params.key);
+        if (!session) return response(id, { aborted: false });
+        await session.abortBash();
         return response(id, { aborted: true });
       }
       case Method.STATE: {
@@ -64,6 +75,7 @@ export function createDispatcher(manager, { onEvent, piVersion, onGuiConfigChang
           state: session.state,
           sessionId: session.sessionId,
           queue: session.queue,
+          bash: session.bashState,
           ui: session.uiState,
           pendingUi: session.pendingUi,
         });
@@ -169,6 +181,26 @@ export function createDispatcher(manager, { onEvent, piVersion, onGuiConfigChang
       case Method.FILES: {
         const files = await searchFiles({ cwd: params.cwd, query: params.query, limit: params.limit });
         return response(id, { files });
+      }
+      case Method.FS_LIST: {
+        const entries = await listDirectory({ root: params.root, dir: params.dir });
+        return response(id, { entries });
+      }
+      case Method.FS_RENAME: {
+        const result = await renameEntry({ root: params.root, path: params.path, name: params.name });
+        return response(id, result);
+      }
+      case Method.FS_DELETE: {
+        const result = await deleteEntry({ root: params.root, path: params.path });
+        return response(id, result);
+      }
+      case Method.FS_INSPECT: {
+        const file = await inspectEntry({ root: params.root, path: params.path });
+        return response(id, { file });
+      }
+      case Method.FS_IMAGE: {
+        const dataUrl = await readImage({ root: params.root, path: params.path });
+        return response(id, { dataUrl });
       }
       case Method.RENAME_SESSION: {
         // 会话正在本进程里跑时必须经 pi 改名，否则文件里追加的名字会被 pi 的写入覆盖

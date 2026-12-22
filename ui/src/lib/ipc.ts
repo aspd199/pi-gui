@@ -6,6 +6,10 @@ import type { RuntimeInfo } from '../../../bridge/contract.js';
 
 export { Method, MUTATING_METHODS } from '../../../bridge/contract.js';
 export type {
+  BashResult,
+  BashRun,
+  DirEntry,
+  FileRefInfo,
   ConfigFileInfo,
   McpFileInfo,
   ConfigResourceItem,
